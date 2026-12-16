@@ -193,10 +193,22 @@ export default function UsersPage() {
   const storage = overview?.storage;
   const cards = overview?.cards;
   const allUsers = users?.users || [];
+  // Verified split: started_bot is only set by the /start command itself.
+  // Everyone else may still be in memory (group chats, or DM without ever
+  // pressing START) and is listed separately below — never mixed into the
+  // started-users / full-memory lists.
+  const nonStartedUsers = useMemo(() => allUsers.filter((user) => !user.started_bot), [allUsers]);
+  const userKind = (user: UserEntry): string => {
+    if (user.started_bot) return "Started";
+    if (user.has_private_chat) return "DM bina /start";
+    if (user.has_group_chat) return "Group-only";
+    return "Memory only";
+  };
   const filteredUsers = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
-    if (!needle) return allUsers;
-    return allUsers.filter((user) =>
+    const base = allUsers.filter((user) => user.started_bot);
+    if (!needle) return base;
+    return base.filter((user) =>
       [String(user.user_id), user.first_name, user.username, user.role]
         .some((value) => String(value || "").toLocaleLowerCase().includes(needle)),
     );
@@ -262,7 +274,7 @@ export default function UsersPage() {
           icon="checkCircle"
           label="Started users"
           value={users?.stats.started_users ?? startedUsers.length}
-          foot={`${users?.stats.total ?? allUsers.length} known users`}
+          foot={`${nonStartedUsers.length} known users never pressed /start`}
         />
         <StatCard
           icon="robot"
@@ -280,7 +292,7 @@ export default function UsersPage() {
           icon="sparkles"
           label="Full-memory users"
           value={users?.stats.full_memory ?? 0}
-          foot={`of ${users?.stats.total ?? 0} known users`}
+          foot={`of ${startedUsers.length} started users`}
         />
         <StatCard
           icon="file"
@@ -493,9 +505,9 @@ export default function UsersPage() {
         )}
       </Card>
 
-      <Card title="Full-memory trusted users" subtitle="Memory trust only — this does not change Telegram permissions">
-        {allUsers.length === 0 ? (
-          <EmptyState icon="users" title="No known users yet">Users will appear after their first recorded turn.</EmptyState>
+      <Card title="Full-memory trusted users" subtitle="Sirf /start karne wale users — memory trust only, Telegram permissions nahi badalta">
+        {startedUsers.length === 0 ? (
+          <EmptyState icon="users" title="No started users yet">Users will appear here after they send /start.</EmptyState>
         ) : (
           <>
             <div className="toolbar">
@@ -508,7 +520,7 @@ export default function UsersPage() {
                   aria-label="Search users"
                 />
               </div>
-              <Badge tone="neutral">{filteredUsers.length} of {allUsers.length} users</Badge>
+              <Badge tone="neutral">{filteredUsers.length} of {startedUsers.length} started users</Badge>
             </div>
             {filteredUsers.length === 0 ? (
               <EmptyState icon="search" title="No users match this search">Try a different name, username or user ID.</EmptyState>
@@ -589,6 +601,83 @@ export default function UsersPage() {
         <p className="fineprint">
           Enabling full memory changes how much history Ishani may recall for that user. It does not grant admin powers,
           owner status or Telegram group permissions.
+        </p>
+      </Card>
+
+      <Card
+        title="Bina /start ke log"
+        subtitle="Verified from memory: in logo ne kabhi /start nahi kiya — groups me baat ki, ya DM me bina START dabaye likha. Ye memory me hain isliye yahan listed hain; started users me nahi gine jate."
+      >
+        {nonStartedUsers.length === 0 ? (
+          <EmptyState icon="users" title="Sabne /start kar rakha hai">Koi aisa user nahi jo bina /start ke baat karta ho.</EmptyState>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Type</th>
+                  <th>Started</th>
+                  <th>Messages</th>
+                  <th>Mongo turns</th>
+                  <th>Last seen</th>
+                  <th>Memory</th>
+                  <th>Chats</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {nonStartedUsers.map((user) => {
+                  const busy = Boolean(busyIds[user.user_id]);
+                  return (
+                    <tr key={user.user_id}>
+                      <td>
+                        <div className="cell-strong">{user.first_name || user.username || `User ${user.user_id}`}</div>
+                        <div className="cell-sub mono">
+                          {user.user_id}{user.username ? ` · @${user.username}` : ""}
+                        </div>
+                      </td>
+                      <td>
+                        <Badge tone={user.has_private_chat ? "warn" : "neutral"}>{userKind(user)}</Badge>
+                      </td>
+                      <td>
+                        <Badge tone="neutral">No</Badge>
+                      </td>
+                      <td>{user.message_count}</td>
+                      <td>{user.logged_turns ?? "—"}</td>
+                      <td>{formatDate(user.last_seen)}</td>
+                      <td>
+                        <Badge tone={user.full_memory ? "ok" : "neutral"}>
+                          {user.full_memory ? "Full memory" : "Standard"}
+                        </Badge>
+                      </td>
+                      <td>
+                        <Link className="profile-link" href={`/users/${user.user_id}`}>
+                          <Icon name="eye" size={15} /> Open chat
+                        </Link>
+                      </td>
+                      <td>
+                        <Button
+                          variant={user.full_memory ? "secondary" : "primary"}
+                          size="sm"
+                          icon={user.full_memory ? "xCircle" : "checkCircle"}
+                          loading={busy}
+                          disabled={!master || busy}
+                          onClick={() => void toggleFullMemory(user)}
+                        >
+                          {user.full_memory ? "Disable" : "Enable"}
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="fineprint">
+          {nonStartedUsers.length} user(s) never pressed /start. Started users: {startedUsers.length}.
+          Full-memory enable karna in par bhi kaam karta hai, lekin ye /start broadcast me nahi jate.
         </p>
       </Card>
 

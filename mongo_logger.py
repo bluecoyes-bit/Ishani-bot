@@ -116,13 +116,16 @@ def _get_collection():
         return None
     with _lock:
         if _client is None:
-            from pymongo import MongoClient
-
+            try:
+                from pymongo import MongoClient
+            except Exception as exc:
+                print(f"⚠️ pymongo unavailable, Mongo logging disabled: {exc}", flush=True)
+                return None
             _client = MongoClient(
                 os.environ[_URI_ENV].strip(),
-                serverSelectionTimeoutMS=3000,
-                connectTimeoutMS=3000,
-                socketTimeoutMS=3000,
+                serverSelectionTimeoutMS=10000,
+                connectTimeoutMS=10000,
+                socketTimeoutMS=15000,
             )
         if _collection is None:
             db = _client[os.environ.get(_DB_ENV, DEFAULT_DB).strip() or DEFAULT_DB]

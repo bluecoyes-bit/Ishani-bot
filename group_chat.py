@@ -220,6 +220,13 @@ async def moderate_group(update, context) -> None:
     user = update.effective_user
     if not message or not chat or not user or chat.type not in ("group", "supergroup"):
         return
+    # Any group activity means the bot is in this group: make it listable
+    # (e.g. /api/groups, /groups) even if nobody ever assigned/registered it.
+    # In-memory only here; update_user() persists on the normal message path.
+    try:
+        b.dm.observe_group(chat.id, getattr(chat, "title", "") or "")
+    except Exception as e:
+        print(f"⚠️ Could not observe group {chat.id}: {e}", flush=True)
     if user.id == context.bot.id:
         return
 
@@ -264,6 +271,9 @@ async def welcome_new_friend(update, context) -> None:
     new_status = new_member.status
 
     try:
+        chat_obj = update.effective_chat
+        if chat_obj and chat_obj.type in ("group", "supergroup"):
+            b.dm.observe_group(chat_obj.id, getattr(chat_obj, "title", "") or "", persist=True)
         user = new_member.user if new_status == "member" else old_member.user
         user_name = user.first_name if user and user.first_name else "Friend"
         user_id = user.id

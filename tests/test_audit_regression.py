@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
 sys.path.insert(0, str(ROOT))
-os.environ.setdefault("ISHANI_NO_DASHBOARD", "1")
+os.environ["ISHANI_NO_DASHBOARD"] = "1"  # force: tests must never write live Mongo
 
 import bot
 import chat_engine

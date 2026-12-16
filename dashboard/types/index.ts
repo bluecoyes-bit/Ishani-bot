@@ -179,11 +179,14 @@ export interface UserEntry {
   full_memory_by?: number | string;
   started_bot?: boolean;
   started_at?: string;
+  has_private_chat?: boolean;
+  has_group_chat?: boolean;
   language_code?: string;
   chat_file?: string;
   last_focus?: string;
   role?: string;
   logged_turns?: number;
+  has_memory?: boolean;
 }
 
 export interface UsersPayload {
@@ -195,6 +198,7 @@ export interface UsersPayload {
     full_memory: number;
     mongo_primary: boolean;
     mongo_users?: number;
+    with_memory?: number;
     stored_turns?: number;
     started_users?: number;
   };

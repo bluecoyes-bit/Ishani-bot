@@ -67,14 +67,22 @@ def _get_collection():
     with _lock:
         if _collection is not None:
             return _collection
-        from pymongo import MongoClient
+        try:
+            from pymongo import MongoClient
+        except Exception as exc:
+            # Fail-open as documented: a missing driver must never crash the bot
+            # (the .venv shipped without pymongo even though requirements lists it).
+            print(f"⚠️ pymongo unavailable, Mongo state disabled: {exc}", flush=True)
+            return None
 
         uri = os.environ[_URI_ENV].strip()
         _client = MongoClient(
             uri,
-            serverSelectionTimeoutMS=3000,
-            connectTimeoutMS=3000,
-            socketTimeoutMS=3000,
+            # 3s was too tight for Atlas SRV cold connects: a single slow
+            # handshake made startup fall back to the stale local mirror.
+            serverSelectionTimeoutMS=10000,
+            connectTimeoutMS=10000,
+            socketTimeoutMS=15000,
         )
         _collection = _client[database_name()][state_collection_name()]
         return _collection

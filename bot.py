@@ -172,14 +172,53 @@ class DataManager:
     def __init__(self, file_path="data.json"):
         self.file_path = Path(file_path)
         self._lock = threading.RLock()
+        self._loaded_from_mongo = False
         self.data = self._load_data()
     
     def _load_data(self) -> Dict[str, Any]:
         """Load runtime state from Mongo first, seeding it from JSON once."""
         with self._lock:
             if mongo_store.enabled():
-                remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
+                # Retry: one transient Atlas timeout must not silently switch
+                # the bot to the stale local mirror (later saves then resurrect
+                # deleted/ghost records back into Mongo).
+                remote = None
+                for attempt in range(3):
+                    remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
+                    if isinstance(remote, dict):
+                        break
+                    if attempt < 2:
+                        _time.sleep(1)
                 if isinstance(remote, dict):
+                    self._loaded_from_mongo = True
+                    # Union (never overwrite) local-only users/groups/owners: a run
+                    # that happened while Mongo was unreachable must not lose the
+                    # people/groups it recorded just because Mongo has older state.
+                    if self.file_path.exists():
+                        try:
+                            with open(self.file_path, 'r', encoding='utf-8') as f:
+                                local = json.load(f)
+                        except Exception:
+                            local = {}
+                        if isinstance(local, dict):
+                            changed = False
+                            for section in ("users", "groups", "owners"):
+                                local_section = local.get(section)
+                                if not isinstance(local_section, dict):
+                                    continue
+                                remote_section = remote.get(section)
+                                if not isinstance(remote_section, dict):
+                                    remote_section = remote[section] = {}
+                                for key, value in local_section.items():
+                                    if key not in remote_section and isinstance(value, dict):
+                                        remote_section[key] = value
+                                        changed = True
+                            if changed:
+                                # Do not persist yet: sync_users_and_memory()
+                                # prunes ghost entries (no memory, never
+                                # started) before the next save, so deleted
+                                # test/ghost users cannot resurrect via union.
+                                print("🔀 Merged local-only users/groups into Mongo state (in-memory; sync will prune ghosts before save)", flush=True)
                     return remote
             if self.file_path.exists():
                 try:
@@ -339,6 +378,10 @@ class DataManager:
                 "role": role,
                 "started_bot": bool(record.get("started_bot")),
                 "started_at": record.get("started_at"),
+                # Verified interaction evidence from memory scopes: a user can
+                # chat in groups (or even DM) without ever pressing /start.
+                "has_private_chat": bool(record.get("has_private_chat")),
+                "has_group_chat": bool(record.get("has_group_chat")),
                 "language_code": str(record.get("language_code") or ""),
             })
         users.sort(key=lambda item: (item["full_memory"], item["message_count"]), reverse=True)
@@ -369,7 +412,37 @@ class DataManager:
                 record["started_bot"] = True
                 record["started_at"] = datetime.now().isoformat(timespec="seconds")
             self.save()
+            # Every user who pressed /start must also exist in memory
+            # (chat:<id> in Mongo + chats/<id>.json mirror), not only in users.
+            self.ensure_user_memory(int(user_id), str(record.get("first_name") or first_name or "User"))
             return record
+
+    def ensure_user_memory(self, user_id: int, first_name: str = "User") -> bool:
+        """Create the per-user memory record if missing. True if it now exists."""
+        try:
+            record = self.load_chat(int(user_id), first_name or "User")
+            self.save_chat(record)
+            return True
+        except Exception as e:
+            print(f"⚠️ Could not ensure memory for user {user_id}: {e}", flush=True)
+            return False
+
+    def memory_user_ids(self) -> set:
+        """User ids that have a memory record (Mongo chat:* keys + local mirrors)."""
+        ids = set()
+        if mongo_store.enabled():
+            for key in mongo_store.state_keys():
+                if key.startswith(mongo_store.CHAT_KEY_PREFIX):
+                    try:
+                        ids.add(int(str(key).split(":", 1)[1]))
+                    except (IndexError, TypeError, ValueError):
+                        continue
+        chat_dir = Path("chats")
+        if chat_dir.exists():
+            for path in chat_dir.glob("*.json"):
+                if path.stem.isdigit():
+                    ids.add(int(path.stem))
+        return ids
 
     def backfill_started_users(self) -> int:
         """One-time migration: earlier versions did not record /start explicitly."""
@@ -606,6 +679,207 @@ class DataManager:
     def get_group(self, group_id: Any) -> Optional[Dict[str, Any]]:
         key = self._group_key(group_id)
         return self.get_groups().get(key) if key else None
+
+    def observe_group(self, group_id: Any, title: str = "", *, persist: bool = False) -> Optional[Dict[str, Any]]:
+        """Record any group the bot is active in, without needing an owner.
+
+        Groups only entered state via /assign or /registergroup before, so a
+        group where the bot was simply added/promoted to admin never showed up
+        in /api/groups. Observing is additive: owner/operator/business/settings
+        of an existing record are never overwritten. Persistence is opt-in
+        because the message path saves right after this (update_user); events
+        with no following save pass persist=True.
+        """
+        key = self._group_key(group_id)
+        if not key:
+            return None
+        with self._lock:
+            groups = self.get_groups()
+            record = groups.get(key)
+            is_new = not isinstance(record, dict)
+            if is_new:
+                record = {
+                    "group_id": int(key),
+                    "business": {},
+                    "settings": {},
+                    "first_seen_at": datetime.now().isoformat(timespec="seconds"),
+                    "source": "observed",
+                }
+                groups[key] = record
+            record["last_seen_at"] = datetime.now().isoformat(timespec="seconds")
+            title = str(title or "").strip()[:200]
+            title_changed = False
+            if title and record.get("business", {}).get("name") != title:
+                if not isinstance(record.get("business"), dict):
+                    record["business"] = {}
+                # Only fill a missing name; an operator-set business name wins.
+                if not record["business"].get("name"):
+                    record["business"]["name"] = title
+                    title_changed = True
+            if persist and (is_new or title_changed):
+                self.save()
+            return record
+
+    def sync_users_and_memory(self) -> Dict[str, Any]:
+        """Reconcile users <-> memory <-> groups against Mongo (startup boot).
+
+        - Every started user gets a memory record (chat:<id>) if missing.
+        - Every memory-only user (chat:<id> with no users entry) gets a users
+          entry, so nobody who talked to the bot is invisible in the list.
+        - Every group scope seen in memory (group:<id>) becomes a known group,
+          so groups the bot merely operates in are listable and their real
+          admin status can be checked.
+        Mongo is primary; local chat mirrors are read only for ids already
+        seeded into Mongo by seed_all().
+        """
+        report = {"memory_created": 0, "users_created": 0, "groups_observed": 0, "users": 0, "memory_users": 0}
+        memory_ids = set()
+        group_ids = set()
+        with self._lock:
+            # If startup fell back to the local mirror (Mongo timeout), reload
+            # Mongo state now that it is reachable: Mongo wins, local fills gaps.
+            if mongo_store.enabled() and not getattr(self, "_loaded_from_mongo", False):
+                remote = mongo_store.load_state(mongo_store.DATA_JSON_KEY)
+                if isinstance(remote, dict):
+                    for section in ("users", "groups", "owners"):
+                        current = self.data.get(section)
+                        if not isinstance(current, dict):
+                            continue
+                        target = remote.get(section)
+                        if not isinstance(target, dict):
+                            target = remote[section] = {}
+                        for key, value in current.items():
+                            if key not in target and isinstance(value, dict):
+                                target[key] = value
+                    self.data.clear()
+                    self.data.update(remote)
+                    self._loaded_from_mongo = True
+                    print("🔁 Reloaded Mongo state in sync (startup had used local mirror)", flush=True)
+            users = self.data.setdefault("users", {})
+            if mongo_store.enabled():
+                for key in mongo_store.state_keys():
+                    if not key.startswith(mongo_store.CHAT_KEY_PREFIX):
+                        continue
+                    try:
+                        uid = int(str(key).split(":", 1)[1])
+                    except (IndexError, TypeError, ValueError):
+                        continue
+                    record = mongo_store.load_state(key)
+                    if not isinstance(record, dict):
+                        continue
+                    memory_ids.add(uid)
+                    conv = record.get("conversations")
+                    # Verified evidence: user-role messages per scope. This is
+                    # what distinguishes real /start users (flag from the /start
+                    # command itself) from group-only / DM-without-/start users.
+                    has_private = has_group = False
+                    count = 0
+                    if isinstance(conv, dict):
+                        for scope, entry in conv.items():
+                            if str(scope).startswith("group:"):
+                                gid = self._group_key(str(scope).split(":", 1)[1])
+                                if gid:
+                                    group_ids.add(int(gid))
+                            if not isinstance(entry, dict):
+                                continue
+                            for day_messages in (entry.get("sections") or {}).values():
+                                for msg in day_messages or []:
+                                    count += 1
+                                    if isinstance(msg, dict) and msg.get("role") == "user":
+                                        if str(scope) == "private":
+                                            has_private = True
+                                        elif str(scope).startswith("group:"):
+                                            has_group = True
+                    existing = users.get(str(uid))
+                    if isinstance(existing, dict):
+                        if (bool(existing.get("has_private_chat")) != has_private
+                                or bool(existing.get("has_group_chat")) != has_group):
+                            existing["has_private_chat"] = has_private
+                            existing["has_group_chat"] = has_group
+                            report["flags_updated"] = report.get("flags_updated", 0) + 1
+                    else:
+                        name = str(record.get("name") or record.get("telegram_name") or "User")
+                        users[str(uid)] = {
+                            "user_id": uid,
+                            "first_name": name,
+                            "message_count": count,
+                            "last_seen": None,
+                            "full_memory": False,
+                            "full_memory_since": None,
+                            "full_memory_by": None,
+                            "chat_file": str(self.CHAT_DIR / f"{uid}.json"),
+                            "memory_sync": True,
+                            "has_private_chat": has_private,
+                            "has_group_chat": has_group,
+                        }
+                        report["users_created"] += 1
+            # Started users missing memory get one created now.
+            for key, record in list(users.items()):
+                if not isinstance(record, dict):
+                    continue
+                try:
+                    uid = int(record.get("user_id") or key)
+                except (TypeError, ValueError):
+                    continue
+                if uid in memory_ids:
+                    continue
+                if record.get("started_bot") and self.ensure_user_memory(uid, str(record.get("first_name") or "User")):
+                    memory_ids.add(uid)
+                    report["memory_created"] += 1
+            # Ghost prune: entries with no memory doc, never started, no chat
+            # evidence and no local mirror are stale/test leftovers (loaded
+            # from an old mirror or unioned in). Real users always have memory
+            # (started users just got one above; chatters have chat docs).
+            if mongo_store.enabled():
+                for key, record in list(users.items()):
+                    if not isinstance(record, dict) or record.get("started_bot"):
+                        continue
+                    try:
+                        uid = int(record.get("user_id") or key)
+                    except (TypeError, ValueError):
+                        continue
+                    if uid in memory_ids:
+                        continue
+                    if record.get("has_private_chat") or record.get("has_group_chat"):
+                        continue
+                    try:
+                        if (self.CHAT_DIR / f"{uid}.json").exists():
+                            continue
+                    except Exception:
+                        pass
+                    del users[key]
+                    report["ghosts_pruned"] = report.get("ghosts_pruned", 0) + 1
+            known_groups = {int(k) for k in self.get_groups() if self._group_key(k)}
+            for gid in sorted(group_ids - known_groups):
+                if self.observe_group(gid):
+                    report["groups_observed"] += 1
+            # Ghost-group prune: no memory scope, no owner/operator, no real
+            # title and bot status never verified (e.g. fake test group
+            # -100111 unioned back from a stale local mirror). Groups with a
+            # real title, owner or verified bot status are always kept.
+            if mongo_store.enabled():
+                for gid_key, grec in list(self.get_groups().items()):
+                    if not isinstance(grec, dict):
+                        continue
+                    try:
+                        gid = int(gid_key)
+                    except (TypeError, ValueError):
+                        continue
+                    if gid in group_ids or grec.get("owner_id") or grec.get("operator_id"):
+                        continue
+                    biz = grec.get("business") if isinstance(grec.get("business"), dict) else {}
+                    gstats = grec.get("stats") if isinstance(grec.get("stats"), dict) else {}
+                    if biz.get("name") or gstats.get("title") or gstats.get("bot_is_admin") is not None:
+                        continue
+                    del self.get_groups()[gid_key]
+                    report["groups_pruned"] = report.get("groups_pruned", 0) + 1
+            report["users"] = len(users)
+            report["memory_users"] = len(memory_ids)
+            if (report["memory_created"] or report["users_created"] or report["groups_observed"]
+                    or report.get("flags_updated") or report.get("ghosts_pruned")
+                    or report.get("groups_pruned")):
+                self.save()
+        return report
 
     def get_group_business(self, group_id: Any) -> Dict[str, Any]:
         record = self.get_group(group_id)
@@ -1044,10 +1318,29 @@ class DataManager:
                 self._refresh_memory(record, text or "", self.is_full_memory(user_id))
             self.save_chat(record)
             user_key = str(user_id)
-            if user_key in self.data.get("users", {}):
-                self.data["users"][user_key]["chat_file"] = str(self._chat_file(user_id))
-                self.data["users"][user_key]["last_focus"] = (record.get("memory") or {}).get("last_focus", "")
-                self.save()
+            users = self.data.setdefault("users", {})
+            if not isinstance(users.get(user_key), dict):
+                # Memory-first users (e.g. talked only in a group, never /start)
+                # must still appear in the users list.
+                users[user_key] = {
+                    "user_id": int(user_id),
+                    "first_name": str(record.get("name") or first_name or "User"),
+                    "message_count": 0,
+                    "last_seen": datetime.now().isoformat(timespec="seconds"),
+                    "full_memory": False,
+                    "full_memory_since": None,
+                    "full_memory_by": None,
+                }
+            users[user_key]["chat_file"] = str(self._chat_file(user_id))
+            users[user_key]["last_focus"] = (record.get("memory") or {}).get("last_focus", "")
+            # Interaction evidence: who actually talked where (user turns only).
+            # started_bot stays separate — chatting, even in DM, is not /start.
+            if role == "user":
+                if scope == "private":
+                    users[user_key]["has_private_chat"] = True
+                elif str(scope).startswith("group:"):
+                    users[user_key]["has_group_chat"] = True
+            self.save()
             return record
 
     def recent_chat(self, user_id: int, first_name: str = "User", limit: int = 24,
@@ -3087,6 +3380,124 @@ async def memory_users_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
+# ========== ALL USERS / ALL GROUPS (MASTER LISTS) ==========
+async def _reply_chunked(update: Update, lines: List[str]) -> None:
+    """Send long master lists without hitting Telegram's 4096-char limit."""
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 3500 and chunk:
+            await update.effective_message.reply_text(chunk, parse_mode="HTML")
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await update.effective_message.reply_text(chunk.rstrip(), parse_mode="HTML")
+
+
+async def all_users_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Master-only: every /start user, checked live against Mongo memory."""
+    if update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text("❌ Master Owner only!")
+        return
+    try:
+        dm.sync_users_and_memory()
+    except Exception as e:
+        print(f"⚠️ users sync failed: {e}", flush=True)
+    memory_ids = dm.memory_user_ids()
+    users = dm.user_directory()
+    started = [u for u in users if u.get("started_bot")]
+    lines = [
+        f"<b>👥 All users ({len(users)})</b> — /start karne wale: <b>{len(started)}</b> · "
+        f"memory me: <b>{sum(1 for u in users if int(u['user_id']) in memory_ids)}</b>",
+        "",
+    ]
+    for item in users:
+        uid = int(item["user_id"])
+        name = html.escape(str(item.get("first_name") or uid))
+        flags = []
+        if item.get("started_bot"):
+            flags.append("▶️ /start kiya")
+        elif item.get("has_private_chat"):
+            flags.append("DM bina /start")
+        elif item.get("has_group_chat"):
+            flags.append("group-only, /start nahi")
+        else:
+            flags.append("/start nahi")
+        flags.append("🧠 memory" if uid in memory_ids else "memory nahi")
+        if item.get("full_memory"):
+            flags.append("full-memory")
+        lines.append(
+            f"• {name} — <code>{uid}</code> | msgs: {item['message_count']} | "
+            f"{html.escape(' · '.join(flags))}"
+            + (f" | @{html.escape(str(item['username']))}" if item.get("username") else "")
+        )
+    await _reply_chunked(update, lines)
+
+
+async def all_groups_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Master-only: every known group + live check kahan bot admin hai."""
+    if update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text("❌ Master Owner only!")
+        return
+    ids = dm.visible_group_ids(ADMIN_ID)
+    if BOT_APP and ids:
+        try:
+            await _refresh_group_stats_async(ids)
+        except Exception as e:
+            print(f"⚠️ group refresh failed: {e}", flush=True)
+    if not ids:
+        await update.effective_message.reply_text(
+            "Abhi koi group known nahi hai. Bot jis group me message/member event "
+            "dekhega ya admin banega, wo yahan list hoga."
+        )
+        return
+    lines = [f"<b>📁 All known groups ({len(ids)})</b>", ""]
+    admin_count = 0
+    for group_id in ids:
+        record = dm.get_group(group_id) or {}
+        business = record.get("business") if isinstance(record.get("business"), dict) else {}
+        stats = record.get("stats") if isinstance(record.get("stats"), dict) else {}
+        name = html.escape(str(business.get("name") or stats.get("title") or f"Group {group_id}"))
+        bot_admin = stats.get("bot_is_admin")
+        if bot_admin is True:
+            admin_count += 1
+            tag = "👑 BOT ADMIN"
+        elif bot_admin is False:
+            tag = "bot sirf member"
+        else:
+            tag = "bot status unknown"
+        lines.append(
+            f"• <b>{name}</b> — <code>{group_id}</code> | {tag} | "
+            f"members: {stats.get('members', '?')} | admins: {stats.get('administrators', '?')} | "
+            f"{html.escape(str(record.get('registration_status', 'observed')))}"
+            + (f" | ⚠️ {html.escape(str(stats.get('bot_error')))}" if stats.get("bot_error") else "")
+        )
+    lines.append(f"\n<b>Bot admin groups: {admin_count}/{len(ids)}</b> (live Telegram check)")
+    await _reply_chunked(update, lines)
+
+
+async def bot_membership_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bot khud kisi group me add/promote/demote/kick ho to turant record karo."""
+    chat = update.effective_chat
+    cm = getattr(update, "my_chat_member", None)
+    if not chat or not cm or chat.type not in ("group", "supergroup"):
+        return
+    try:
+        record = dm.observe_group(chat.id, getattr(chat, "title", "") or "")
+        if record is None:
+            return
+        is_admin, perms, status_text = _bot_is_admin_of(cm.new_chat_member)
+        stats = dict(record.get("stats") or {})
+        stats.update({
+            "bot_is_admin": is_admin, "bot_permissions": perms, "bot_status": status_text,
+            "checked_at": datetime.now().isoformat(timespec="seconds"),
+        })
+        record["stats"] = stats
+        dm.save()
+        print(f"📌 Bot membership {chat.id}: status={status_text} admin={is_admin}", flush=True)
+    except Exception as e:
+        print(f"⚠️ Bot membership record failed {chat.id}: {e}", flush=True)
+
+
 # ========== FREE WEB SEARCH COMMAND ==========
 async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Explicit /search entry point. Uses the same free, rate-limited search core."""
@@ -3141,6 +3552,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /owners - List owners (master only)\n"
         "• /fullmemory <code>user_id</code> [on|off] - Dedicated remember-everything mode (master only, memory only — no admin powers)\n"
         "• /memoryusers - List full-memory trusted users (master only)\n"
+        "• /users - Sab /start users + memory check (master only)\n"
+        "• /groups - Sab known groups + kahan bot admin hai, live check (master only)\n"
         "• /verifygroup <code>group_id</code> - Verify a group (master only)\n"
         "• /webtoken - Get your scoped dashboard token (private chat)\n"
         "• Just ask in normal language: search the web, check group admin status, generate a script, or prepare a report. Broadcasts and destructive actions need approval.\n"
@@ -3938,11 +4351,22 @@ async def _tool_group_admin_status(actor_id: int) -> str:
         except Exception:
             verified = False
         stats = dict(record.get("stats") or {})
+        # The bot's own admin status (refreshed live just above / in stats).
+        bot_admin = stats.get("bot_is_admin")
+        try:
+            _me = await BOT_APP.bot.get_me()
+            _member = await BOT_APP.bot.get_chat_member(int(group_id), int(_me.id))
+            bot_admin, _perms, _status = _bot_is_admin_of(_member)
+            stats.update({"bot_is_admin": bot_admin, "bot_permissions": _perms,
+                          "bot_status": _status})
+        except Exception:
+            verified = False
         stats.update({"administrators": admins, "members": members,
                       "checked_at": datetime.now().isoformat(timespec="seconds")})
         record["stats"] = stats
         lines.append(
-            f"\n• {name} ({group_id}) — admins: {admins if verified else 'unknown'}, "
+            f"\n• {name} ({group_id}) — bot admin: {bot_admin if bot_admin is not None else 'unknown'}, "
+            f"admins: {admins if verified else 'unknown'}, "
             f"members: {members if verified else 'unknown'}, "
             f"status: {record.get('registration_status', 'assigned')}, "
             f"verified: {'yes' if verified else 'no'}"
@@ -5809,10 +6233,37 @@ def _stop_dashboard() -> None:
             pass
 
 
+_BOT_MEMBER_PERMISSIONS = (
+    "can_change_info", "can_delete_messages", "can_invite_users", "can_restrict_members",
+    "can_pin_messages", "can_manage_topics", "can_promote_members", "can_manage_chat",
+    "can_post_stories", "can_edit_stories", "can_delete_stories", "can_manage_video_chats",
+    "can_post_messages", "can_edit_messages", "can_delete_messages_in_other_chats",
+)
+
+
+def _bot_is_admin_of(member) -> Tuple[Optional[bool], Optional[Dict[str, bool]], str]:
+    """(is_admin, permissions, status) from a ChatMember for the bot itself."""
+    status = getattr(member, "status", None)
+    status_text = str(getattr(status, "value", status) or "")
+    if status_text in ("administrator", "creator", "owner"):
+        perms = {name: bool(getattr(member, name, False))
+                 for name in _BOT_MEMBER_PERMISSIONS if hasattr(member, name)}
+        return True, perms or None, status_text
+    if status_text:
+        return False, None, status_text
+    return None, None, ""
+
+
 async def _refresh_group_stats_async(group_ids: List[int]) -> None:
     """Read real Telegram group stats; never fail the whole dashboard for one group."""
     if not BOT_APP:
         return
+    bot_id = getattr(BOT_APP.bot, "id", None)
+    if not bot_id:
+        try:
+            bot_id = (await BOT_APP.bot.get_me()).id
+        except Exception:
+            bot_id = None
     for group_id in group_ids:
         record = dm.get_group(group_id)
         if not record:
@@ -5821,16 +6272,33 @@ async def _refresh_group_stats_async(group_ids: List[int]) -> None:
         try:
             chat = await BOT_APP.bot.get_chat(int(group_id))
             stats["title"] = getattr(chat, "title", "") or ""
+            stats.pop("title_error", None)
+            if stats["title"] and not (record.get("business") or {}).get("name"):
+                record.setdefault("business", {})["name"] = stats["title"]
         except Exception as e:
             stats["title"] = ""
             stats["title_error"] = str(e)[:120]
+        if bot_id:
+            try:
+                member = await BOT_APP.bot.get_chat_member(int(group_id), int(bot_id))
+                is_admin, perms, status_text = _bot_is_admin_of(member)
+                stats["bot_is_admin"] = is_admin
+                stats["bot_permissions"] = perms
+                stats["bot_status"] = status_text
+                stats.pop("bot_error", None)
+            except Exception as e:
+                stats["bot_error"] = str(e)[:120]
         for key, call in (
             ("members", lambda: BOT_APP.bot.get_chat_member_count(int(group_id))),
             ("administrators", lambda: BOT_APP.bot.get_chat_administrators(int(group_id))),
         ):
             try:
                 value = await call()
-                stats[key] = len(value) if isinstance(value, list) else int(value)
+                # PTB returns a tuple of ChatMember for administrators, an int
+                # for member count; the old list-only check threw on the tuple
+                # and silently recorded 0 administrators for every group.
+                stats[key] = len(value) if isinstance(value, (list, tuple)) else int(value)
+                stats.pop(key + "_error", None)
             except Exception as e:
                 stats[key] = 0
                 stats[key + "_error"] = str(e)[:120]
@@ -6259,6 +6727,9 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 "business": business,
                 "settings": settings,
                 "stats": {"administrators": admins, "members": mems, "title": stats.get("title", ""),
+                          "bot_status": stats.get("bot_status", ""),
+                          "bot_error": stats.get("bot_error", ""),
+                          "title_error": stats.get("title_error", ""),
                           "checked_at": stats.get("checked_at", "")},
                 "username": stats.get("username") or "",
                 "is_public": bool(stats.get("username")),
@@ -6363,7 +6834,10 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 admins = int(stats.get("administrators") or 0)
                 administrators += admins
                 members += int(stats.get("members") or 0)
-                if stats.get("checked_at") and admins > 0:
+                # Count only groups where the BOT itself is admin (verified via
+                # get_chat_member in _refresh_group_stats_async), not any group
+                # that merely has some human administrators.
+                if stats.get("bot_is_admin") is True:
                     bot_admin_groups += 1
                 if record.get("owner_id"):
                     try:
@@ -6522,12 +6996,49 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 return self._json(403, {"ok": False, "message": "Master owner only."})
             users = dm.user_directory()
             turn_counts = mongo_logger.user_turn_counts(self._admin_ids())
-            chat_state_users = sum(
-                1 for key in mongo_store.state_keys()
-                if key.startswith(mongo_store.CHAT_KEY_PREFIX)
-            )
+            # Live Mongo check: every chat:<id> memory doc is a real user too,
+            # even if this process has not synced it into the directory yet.
+            memory = {}
+            for key in mongo_store.state_keys():
+                if key.startswith(mongo_store.CHAT_KEY_PREFIX):
+                    try:
+                        memory[int(str(key).split(":", 1)[1])] = True
+                    except (IndexError, TypeError, ValueError):
+                        continue
+            known_ids = {int(u["user_id"]) for u in users}
+            for uid in sorted(set(memory) - known_ids):
+                record = mongo_store.load_state(mongo_store.chat_state_key(uid))
+                if not isinstance(record, dict):
+                    continue
+                count = 0
+                has_private = has_group = False
+                conv = record.get("conversations")
+                if isinstance(conv, dict):
+                    for scope, entry in conv.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        for day_messages in (entry.get("sections") or {}).values():
+                            for msg in day_messages or []:
+                                count += 1
+                                if isinstance(msg, dict) and msg.get("role") == "user":
+                                    if str(scope) == "private":
+                                        has_private = True
+                                    elif str(scope).startswith("group:"):
+                                        has_group = True
+                users.append({
+                    "user_id": uid,
+                    "first_name": str(record.get("name") or record.get("telegram_name") or "User"),
+                    "username": "", "message_count": count, "last_seen": None,
+                    "full_memory": False, "full_memory_since": None,
+                    "full_memory_by": None, "chat_file": None, "last_focus": None,
+                    "role": "user", "started_bot": False, "started_at": None,
+                    "has_private_chat": has_private, "has_group_chat": has_group,
+                    "language_code": "",
+                })
+            chat_state_users = len(memory)
             for user in users:
                 user["logged_turns"] = int(turn_counts.get(int(user["user_id"]), 0))
+                user["has_memory"] = int(user["user_id"]) in memory or bool(user.get("chat_file"))
             return self._json(200, {
                 "ok": True,
                 "role": session["role"],
@@ -6537,6 +7048,7 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                     "full_memory": sum(1 for item in users if item.get("full_memory")),
                     "mongo_primary": mongo_store.enabled(),
                     "mongo_users": chat_state_users,
+                    "with_memory": sum(1 for item in users if item.get("has_memory")),
                     "stored_turns": sum(turn_counts.values()),
                     "started_users": sum(1 for item in users if item.get("started_bot")),
                 },
@@ -7806,6 +8318,8 @@ async def configure_command_menu(app):
         BotCommand("fullmemory", "Full-memory trusted user (master only)"),
         BotCommand("memoryusers", "List full-memory users (master only)"),
         BotCommand("mygroups", "See only your groups"),
+        BotCommand("users", "All /start users + memory check (master)"),
+        BotCommand("groups", "All groups + bot-admin check (master)"),
         BotCommand("webtoken", "Get dashboard token (private)"),
         BotCommand("stop", "Stop the bot (admin only)"),
     ])
@@ -7851,6 +8365,30 @@ async def post_init(app):
     backfilled = dm.backfill_started_users()
     if backfilled:
         print(f"👥 Backfilled /start records for {backfilled} existing user(s)", flush=True)
+    # Reconcile Mongo: started users without memory get one, memory-only users
+    # join the users list, and every group seen in memory becomes listable.
+    try:
+        report = dm.sync_users_and_memory()
+        print(
+            f"🔁 Users/memory sync: users={report['users']} memory={report['memory_users']} "
+            f"memory_created={report['memory_created']} users_created={report['users_created']} "
+            f"groups_observed={report['groups_observed']} flags_updated={report.get('flags_updated', 0)} "
+            f"ghosts_pruned={report.get('ghosts_pruned', 0)}", flush=True,
+        )
+    except Exception as e:
+        print(f"⚠️ Users/memory sync failed (bot continues): {e}", flush=True)
+    # Live-check every known group once: title + is the bot itself an admin?
+    try:
+        known_ids = dm.visible_group_ids(ADMIN_ID)
+        if known_ids:
+            await _refresh_group_stats_async(known_ids)
+            bot_admin = sum(
+                1 for gid in known_ids
+                if ((dm.get_group(gid) or {}).get("stats") or {}).get("bot_is_admin") is True
+            )
+            print(f"📁 Group check: {len(known_ids)} known group(s), bot is admin in {bot_admin}", flush=True)
+    except Exception as e:
+        print(f"⚠️ Startup group check failed (bot continues): {e}", flush=True)
     refresh_prewritten()
     start_prewritten_refresh()
     if tg is not None:
@@ -7922,6 +8460,8 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("webtoken", web_token_command))
     app.add_handler(CommandHandler("fullmemory", full_memory_command))
     app.add_handler(CommandHandler("memoryusers", memory_users_command))
+    app.add_handler(CommandHandler("users", all_users_command))
+    app.add_handler(CommandHandler("groups", all_groups_command))
     
     # ===== CALLBACK HANDLERS =====
     app.add_handler(CallbackQueryHandler(admin_callback, pattern="^admin_"))
@@ -7942,6 +8482,8 @@ if __name__ == "__main__":
     
     # ===== MEMBER HANDLERS =====
     app.add_handler(ChatMemberHandler(welcome_new_friend, ChatMemberHandler.CHAT_MEMBER))
+    # Bot's OWN membership: delivered only with the my_chat_member update type.
+    app.add_handler(ChatMemberHandler(bot_membership_handler, ChatMemberHandler.MY_CHAT_MEMBER))
     
     # ===== ERROR HANDLER =====
     app.add_error_handler(error_handler)
@@ -7971,7 +8513,7 @@ if __name__ == "__main__":
     print(f"✅ Ready to serve!", flush=True)
     print("=" * 50, flush=True)
     
-    app.run_polling(allowed_updates=["chat_member", "message", "callback_query"])
+    app.run_polling(allowed_updates=["chat_member", "my_chat_member", "message", "callback_query"])
 
 
 
