@@ -9,6 +9,7 @@ import { Card } from "@/components/shared/Card";
 import { Button } from "@/components/shared/Button";
 import { Notice } from "@/components/shared/Notice";
 import { StatCard } from "@/components/dashboard/StatCard";
+import { GroupMentionsComposer } from "@/components/groups/GroupMentionsComposer";
 
 export default function GroupsPage() {
   const [data, setData] = useState<GroupsPayload | null>(null);
@@ -54,6 +55,8 @@ export default function GroupsPage() {
 
       <GlobalModerationCard />
 
+      {data?.groups?.length ? <GroupMentionsComposer groups={data.groups} /> : null}
+
       <Card title="All groups" subtitle="Select groups for scoped broadcasts, then open Manage for full details">
         {data ? (
           <GroupsTable groups={data.groups || []} role={data.role} onChanged={() => void load()} />
@@ -61,6 +64,7 @@ export default function GroupsPage() {
           <div className="skeleton" style={{ height: 180 }} />
         )}
       </Card>
+
     </div>
   );
 }

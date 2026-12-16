@@ -317,6 +317,7 @@ async def handle_ai_chat(update, context) -> None:
     chat = update.effective_chat
     chat_scope = f"group:{chat.id}" if chat and chat.type in ("group", "supergroup") else "private"
 
+    b.track_group_member(chat, update.effective_user)
     if not await b.should_reply(update, context):
         return
 

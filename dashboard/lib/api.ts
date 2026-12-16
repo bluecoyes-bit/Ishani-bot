@@ -111,6 +111,8 @@ export const api = {
   groupAction: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; verified?: boolean; action?: string; result?: string; note?: string; message?: string }>("/group/action", { method: "POST", body }),
   removeGroup: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; message?: string }>("/group/remove", { method: "POST", body }),
   broadcast: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; sent?: number; failed?: number; results?: Array<{ group_id: number; ok: boolean; error?: string }>; message?: string }>("/broadcast", { method: "POST", body }),
+  groupMentionBroadcast: (body: { group_id: number; message: string; button_text: string; button_url: string }) =>
+    apiFetch<{ ok: boolean; group_id?: number; known_members?: number; mentioned?: number; batches?: Array<{ ok: boolean; mentions: number; error?: string }>; message?: string }>("/group/mention-broadcast", { method: "POST", body }),
   groupSettings: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; message?: string }>("/group/settings", { method: "POST", body }),
   aiHistory: () => apiFetch<{ ok: boolean; messages: import("@/types").ChatTurn[] }>("/ai/history"),
   aiChat: (body: Record<string, unknown>) => apiFetch<import("@/types").ChatPayload>("/ai/chat", { method: "POST", body }),

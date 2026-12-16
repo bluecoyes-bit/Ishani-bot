@@ -6360,6 +6360,63 @@ async def _broadcast_groups_async(actor_id: int, group_ids: List[int], message: 
     return results
 
 
+async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message: str,
+                                          button_text: str, button_url: str) -> Dict[str, Any]:
+    """Send a group template with every tracked human mentioned in size-safe batches."""
+    record = dm.get_group(group_id) or {}
+    members = [item for item in _known_members_of(record)
+               if isinstance(item.get("id"), int) and item["id"] > 0 and not item.get("is_bot")]
+    # Older records may not have is_bot normalized; exclude bots when that field exists.
+    if not members:
+        return {"ok": False, "message": "No tracked group members are available yet."}
+    group_name = str((record.get("business") or {}).get("name") or group_id)
+    message = html.escape(_render_template(
+        message, {"group_name": group_name, "member_count": str(len(members))}
+    ))
+    button_url = _public_http_url(button_url)
+    if not button_url:
+        return {"ok": False, "message": "Enter a public http(s) URL for the inline button."}
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(button_text, url=button_url)]])
+    base = message.strip()
+    base_len = len(base) + 2
+    max_mentions_chars = max(300, 3900 - base_len)
+    batches: List[List[Dict[str, Any]]] = []
+    current: List[Dict[str, Any]] = []
+    current_chars = 0
+    for member in members:
+        label = html.escape(str(member.get("first_name") or member.get("username") or member["id"])[:60])
+        entity = f'<a href="tg://user?id={int(member["id"])}">{label}</a>'
+        if current and (len(current) >= 45 or current_chars + len(entity) + 1 > max_mentions_chars):
+            batches.append(current)
+            current, current_chars = [], 0
+        current.append({"html": entity, "id": int(member["id"])})
+        current_chars += len(entity) + 1
+    if current:
+        batches.append(current)
+
+    results = []
+    for index, batch in enumerate(batches, 1):
+        mention_html = " ".join(item["html"] for item in batch)
+        suffix = f"\n\n{mention_html}"
+        if len(batches) > 1:
+            suffix += f"\n\n({index}/{len(batches)})"
+        try:
+            sent = await BOT_APP.bot.send_message(
+                chat_id=group_id, text=base + suffix, parse_mode="HTML", reply_markup=keyboard
+            )
+            results.append({"ok": True, "message_id": getattr(sent, "message_id", None),
+                            "mentions": len(batch)})
+        except Exception as e:
+            results.append({"ok": False, "mentions": 0, "error": str(e)[:200]})
+        await asyncio.sleep(0.08)
+    total_sent = sum(int(item.get("mentions") or 0) for item in results if item.get("ok"))
+    dm.audit("group_mentions_broadcast", actor_id, str(group_id),
+             f"mentions={total_sent}/{len(members)} batches={len(batches)}")
+    return {"ok": total_sent == len(members), "group_id": group_id,
+            "known_members": len(members), "mentioned": total_sent,
+            "batches": results}
+
+
 async def _broadcast_users_async(actor_id: int,
                                  targets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Send one master-authored message to each selected user, with real outcomes."""
@@ -6462,8 +6519,41 @@ def _known_members_of(record: Dict[str, Any]) -> List[Dict[str, Any]]:
             "first_name": item.get("first_name") or item.get("first") or "",
             "last_seen": item.get("last_seen") or item.get("seen_at") or "",
             "source": item.get("source") or "",
+            "is_bot": bool(item.get("is_bot", False)),
         })
     return result
+
+
+def track_group_member(chat: Any, user: Any) -> None:
+    """Persist only members observed in real Telegram updates; never infer group membership."""
+    if (not chat or chat.type not in ("group", "supergroup") or not user
+            or getattr(user, "is_bot", False)):
+        return
+    record = dm.observe_group(chat.id, getattr(chat, "title", "") or "")
+    if record is None:
+        return
+    members = record.setdefault("known_members", {})
+    if not isinstance(members, dict):
+        members = record["known_members"] = {}
+    key = str(int(user.id))
+    now = datetime.now()
+    old = members.get(key) if isinstance(members.get(key), dict) else {}
+    try:
+        last_seen = datetime.fromisoformat(str(old.get("last_seen") or ""))
+        due = (now - last_seen).total_seconds() >= 900
+    except ValueError:
+        due = True
+    current_name = str(getattr(user, "first_name", "") or "")[:100]
+    current_username = str(getattr(user, "username", "") or "")[:100]
+    if (due or old.get("first_name") != current_name or old.get("username") != current_username
+            or old.get("is_bot") is not False):
+        members[key] = {
+            "id": int(user.id), "first_name": current_name,
+            "username": current_username, "is_bot": False,
+            "last_seen": now.isoformat(timespec="seconds"),
+            "source": "message_update",
+        }
+        dm.save()
 
 
 def _scoped_audit_entries(session: Dict[str, Any], limit: int = 15) -> List[Dict[str, Any]]:
@@ -8063,6 +8153,40 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                     return self._unauthorized()
                 code, payload = self._perform_broadcast(session, data)
                 return self._json(code, payload)
+            except Exception as e:
+                return self._json(500, {"ok": False, "message": str(e)[:300]})
+        if path == "/api/group/mention-broadcast":
+            try:
+                session = self._auth()
+                if not session:
+                    return self._unauthorized()
+                try:
+                    group_id = int(data.get("group_id"))
+                except (TypeError, ValueError):
+                    return self._json(400, {"ok": False, "message": "Valid group_id is required."})
+                if group_id not in session["group_ids"]:
+                    return self._json(403, {"ok": False, "message": "This group is outside your scope."})
+                message = str(data.get("message") or "").strip()
+                button_text = re.sub(r"[\r\n\x00-\x1f]", " ", str(data.get("button_text") or "")).strip()
+                button_url = str(data.get("button_url") or "").strip()
+                if not message:
+                    return self._json(400, {"ok": False, "message": "Message template is required."})
+                if len(message) > 1800:
+                    return self._json(400, {"ok": False, "message": "Template is too long (1800 characters max)."})
+                if not button_text or len(button_text) > 64:
+                    return self._json(400, {"ok": False, "message": "Inline button text must be 1-64 characters."})
+                if not _public_http_url(button_url):
+                    return self._json(400, {"ok": False, "message": "Inline button needs a public http(s) URL."})
+                if not BOT_APP:
+                    return self._json(503, {"ok": False, "message": "Bot is not connected; nothing was sent."})
+                result = _run_bot_coro(_broadcast_group_mentions_async(
+                    int(session["user_id"]), group_id, message, button_text, button_url
+                ))
+                if result is None:
+                    return self._json(503, {"ok": False, "message": "Telegram send timed out."})
+                if result.get("message"):
+                    return self._json(400, result)
+                return self._json(200 if result.get("ok") else 207, result)
             except Exception as e:
                 return self._json(500, {"ok": False, "message": str(e)[:300]})
         if path == "/api/group/action":
