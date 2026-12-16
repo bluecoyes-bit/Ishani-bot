@@ -5822,22 +5822,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         language_code=getattr(update.effective_user, "language_code", "") or "",
     )
 
-    payload = (context.args[0] if getattr(context, "args", None) else "") or ""
-    if str(payload).startswith("join_"):
-        name = update.effective_user.first_name or "yaar"
-        await update.message.reply_text(start_dm_intro(name))
-        return
-
-    if update.effective_user.id == ADMIN_ID:
-        await update.message.reply_text(
-            "🎉 Welcome Admin! Ishani is ready to serve.\n\n"
-            "Admin controls dashboard par hain — /users, /groups, /help se saare commands dekh sakte hain."
-        )
-    else:
-        await update.message.reply_text(
-            f"👋 Hello {first_name}! I'm Ishani, your Chelsea Football assistant.\n\n"
-            f"Ask me anything about earning, investments, or use /help for commands. 😊"
-        )
+    # Every /start (admin included, join deep-links too): exactly one line.
+    await update.message.reply_text("hello mai ishani, kaise ho aap")
 
 async def stop_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /stop command (admin only)"""

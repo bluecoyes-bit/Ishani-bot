@@ -32,11 +32,8 @@ def authorization_notice() -> str:
 
 
 def start_dm_intro(name: str) -> str:
-    """First line after the welcome deep link. No anti-group, no DM pressure."""
-    return (
-        f"Arre {name}, aa gaye. Yahan aaram se baat karte hain.\n"
-        "Ek baat bata — side income dekh rahe ho ya bas football dekhne aaye ho?"
-    )
+    """Kept for import compatibility; /start replies with the single line."""
+    return "hello mai ishani, kaise ho aap"
 
 
 def dm_system_addendum(fraud_dm: bool, has_media_type: bool) -> str:
