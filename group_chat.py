@@ -274,6 +274,14 @@ async def welcome_new_friend(update, context) -> None:
         chat_obj = update.effective_chat
         if chat_obj and chat_obj.type in ("group", "supergroup"):
             b.dm.observe_group(chat_obj.id, getattr(chat_obj, "title", "") or "", persist=True)
+            # Event tracking fallback: join -> add, leave/kick -> remove.
+            if new_status == "member" and not new_member.user.is_bot:
+                b.track_group_member(chat_obj, new_member.user, source="chat_member_join")
+            elif new_status in ("left", "kicked", "banned", "restricted"):
+                b.untrack_group_member(chat_obj, (old_member.user.id if old_member and old_member.user else new_member.user.id))
+            # Disabled welcome doc = group stays silent (no join, no goodbye).
+            if b.dm.get_group_settings(chat_obj.id).get("welcome_enabled") is False:
+                return
         user = new_member.user if new_status == "member" else old_member.user
         user_name = user.first_name if user and user.first_name else "Friend"
         user_id = user.id

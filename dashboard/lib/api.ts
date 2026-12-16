@@ -113,6 +113,12 @@ export const api = {
   broadcast: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; sent?: number; failed?: number; results?: Array<{ group_id: number; ok: boolean; error?: string }>; message?: string }>("/broadcast", { method: "POST", body }),
   groupMentionBroadcast: (body: { group_id: number; message: string; button_text: string; button_url: string }) =>
     apiFetch<{ ok: boolean; group_id?: number; known_members?: number; mentioned?: number; batches?: Array<{ ok: boolean; mentions: number; error?: string }>; message?: string }>("/group/mention-broadcast", { method: "POST", body }),
+  tagAll: (groupId: string | number, body: { text: string; button_label?: string }) =>
+    apiFetch<{ ok: boolean; group_id?: number; known_members?: number; tagged?: number; mentioned?: number; messages?: number; batches?: Array<{ ok: boolean; mentions?: number; chars?: number; error?: string }>; message?: string }>(`/groups/${groupId}/tag-all`, { method: "POST", body }),
+  syncMembers: (groupId: string | number) =>
+    apiFetch<{ ok: boolean; synced?: number; added?: number; known?: number; message?: string }>(`/groups/${groupId}/sync-members`, { method: "POST", body: {} }),
+  saveMtprotoConfig: (body: { api_id: string; api_hash?: string }) =>
+    apiFetch<{ ok: boolean; mtproto_api_id?: string; mtproto_has_hash?: boolean; message?: string }>("/mtproto/config", { method: "POST", body }),
   groupSettings: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; message?: string }>("/group/settings", { method: "POST", body }),
   aiHistory: () => apiFetch<{ ok: boolean; messages: import("@/types").ChatTurn[] }>("/ai/history"),
   aiChat: (body: Record<string, unknown>) => apiFetch<import("@/types").ChatPayload>("/ai/chat", { method: "POST", body }),
@@ -120,7 +126,7 @@ export const api = {
   task: (id: string) => apiFetch<{ ok: boolean; task: import("@/types").TaskRecord }>(`/tasks?id=${encodeURIComponent(id)}`),
   lessons: () => apiFetch<{ ok: boolean; lessons: string[]; link_controls: Record<string, unknown> }>("/lessons"),
   addLesson: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; lessons?: string[]; message?: string }>("/lessons", { method: "POST", body }),
-  config: () => apiFetch<{ ok: boolean; endpoint?: string; model?: string; has_key?: boolean; message?: string }>("/config"),
+  config: () => apiFetch<{ ok: boolean; endpoint?: string; model?: string; has_key?: boolean; mtproto_api_id?: string; mtproto_has_hash?: boolean; message?: string }>("/config"),
   saveConfig: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; message?: string; model?: string }>("/config", { method: "POST", body }),
   testConfig: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; message?: string }>("/test", { method: "POST", body }),
 };

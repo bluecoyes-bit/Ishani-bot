@@ -13,10 +13,12 @@ import { EmptyState } from "@/components/shared/EmptyState";
 import { GlobalModerationCard } from "@/components/groups/GlobalModerationCard";
 
 export default function SettingsPage() {
-  const [config, setConfig] = useState<{ endpoint?: string; model?: string; has_key?: boolean } | null>(null);
+  const [config, setConfig] = useState<{ endpoint?: string; model?: string; has_key?: boolean; mtproto_api_id?: string; mtproto_has_hash?: boolean } | null>(null);
   const [endpoint, setEndpoint] = useState("");
   const [model, setModel] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [mtApiId, setMtApiId] = useState("");
+  const [mtApiHash, setMtApiHash] = useState("");
   const [lessons, setLessons] = useState<string[]>([]);
   const [linkControls, setLinkControls] = useState<Record<string, unknown>>({});
   const [newLesson, setNewLesson] = useState("");
@@ -38,6 +40,7 @@ export default function SettingsPage() {
       setConfig(configResult.data);
       setEndpoint(configResult.data.endpoint || "");
       setModel(configResult.data.model || "");
+      setMtApiId(configResult.data.mtproto_api_id || "");
     }
     if (lessonsResult.data?.ok) {
       setLessons(lessonsResult.data.lessons || []);
@@ -60,6 +63,20 @@ export default function SettingsPage() {
     else {
       setNotice(result.data?.message || "Model settings saved.");
       setApiKey("");
+      void load();
+    }
+  };
+
+  const saveMtproto = async () => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    const result = await api.saveMtprotoConfig({ api_id: mtApiId.trim(), ...(mtApiHash.trim() ? { api_hash: mtApiHash.trim() } : {}) });
+    setBusy(false);
+    if (result.error) setError(result.error);
+    else {
+      setNotice("MTProto settings saved. Hash kabhi response me nahi aata — blank chhodne par saved hash rehta hai.");
+      setMtApiHash("");
       void load();
     }
   };
@@ -159,6 +176,25 @@ export default function SettingsPage() {
           )}
         </Card>
       </div>
+
+      <Card title="Group member sync (MTProto)" subtitle="Bot API members list nahi de sakta — ye Telethon (MTProto) se supergroup ke saare humans sync karta hai. Bot group me ADMIN hona chahiye (bina admin ke CHAT_ADMIN_REQUIRED aayega).">
+        {masterOnly ? (
+          <EmptyState icon="shield" title="Master Owner only">MTProto credentials sirf master ke liye hain.</EmptyState>
+        ) : (
+          <>
+            <div className="field"><label>API ID (my.telegram.org/apps)</label><input value={mtApiId} onChange={(event) => setMtApiId(event.target.value)} placeholder="e.g. 1234567" inputMode="numeric" /></div>
+            <div className="field">
+              <label>API Hash {config?.mtproto_has_hash ? "(saved hai — blank chhodne par purana hash rehta hai)" : ""}</label>
+              <input type="password" value={mtApiHash} onChange={(event) => setMtApiHash(event.target.value)} autoComplete="off" />
+            </div>
+            <div className="row">
+              <Button icon="check" loading={busy} onClick={() => void saveMtproto()}>Save</Button>
+              {config?.mtproto_has_hash && <Badge tone="ok">hash saved</Badge>}
+            </div>
+            <p className="fineprint">Hash write-only hai: kisi bhi API response me kabhi nahi aata. Bot token server-side hi use hota hai, frontend par kabhi nahi.</p>
+          </>
+        )}
+      </Card>
 
       <GlobalModerationCard />
 

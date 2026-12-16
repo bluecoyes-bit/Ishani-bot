@@ -948,8 +948,8 @@ class DataManager:
 
     def set_group_details(self, actor_id: Any, admin_id: int, group_id: Any, key: str, value: Any) -> bool:
         """Operator may edit ONLY their assigned group's own details/settings."""
-        allowed_business = {"name", "join_link", "welcome_message", "notes"}
-        allowed_settings = {"bot_muted", "links_allowed", "group_mode"} | set(GROUP_MODERATION_KEYS)
+        allowed_business = {"name", "join_link", "welcome_message", "welcome_button_label", "notes"}
+        allowed_settings = {"bot_muted", "links_allowed", "group_mode", "welcome_enabled"} | set(GROUP_MODERATION_KEYS)
         key = (key or "").strip().lower()
         if key not in allowed_business | allowed_settings:
             return False
@@ -1191,6 +1191,69 @@ class DataManager:
     def uses_openai_compatible(self) -> bool:
         cfg = self.get_ai_config()
         return bool(cfg.get("endpoint") and cfg.get("api_key"))
+
+    # ----- MTProto member sync settings (secrets live only in Mongo state) -----
+    def get_mtproto_config(self) -> Dict[str, Any]:
+        """api_id is public-ish; the hash must NEVER leave the server."""
+        raw = self.data.get("mtproto") if isinstance(self.data.get("mtproto"), dict) else {}
+        try:
+            api_id = int(raw.get("api_id") or 0)
+        except (TypeError, ValueError):
+            api_id = 0
+        return {
+            "api_id": api_id,
+            "has_hash": bool(str(raw.get("api_hash") or "").strip()),
+        }
+
+    def save_mtproto_config(self, api_id: Any, api_hash: str) -> Dict[str, Any]:
+        """Partial-save: blank hash keeps the saved one (never clears secretly)."""
+        try:
+            api_id_value = int(api_id) if str(api_id or "").strip() else 0
+        except (TypeError, ValueError):
+            api_id_value = 0
+        current = self.data.get("mtproto") if isinstance(self.data.get("mtproto"), dict) else {}
+        cfg = dict(current)
+        cfg["api_id"] = api_id_value
+        candidate = str(api_hash or "").strip()
+        if candidate and not _is_masked_key(candidate):
+            cfg["api_hash"] = candidate
+        self.data["mtproto"] = cfg
+        self.save()
+        return self.get_mtproto_config()
+
+    def set_user_identity(self, user_id: Any, full_name: str, username: str = "") -> None:
+        """Record a member's display identity for mentions (never grants roles)."""
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return
+        if uid <= 0:
+            return
+        users = self.data.setdefault("users", {})
+        record = users.get(str(uid)) if isinstance(users, dict) else None
+        changed = False
+        if not isinstance(record, dict):
+            record = {
+                "user_id": uid,
+                "first_name": str(full_name or "User")[:100],
+                "message_count": 0,
+                "last_seen": None,
+                "full_memory": False,
+                "full_memory_since": None,
+                "full_memory_by": None,
+            }
+            users[str(uid)] = record
+            changed = True
+        name = str(full_name or "").strip()[:100]
+        if name and record.get("first_name") != name:
+            record["first_name"] = name
+            changed = True
+        uname = str(username or "").strip().lstrip("@")[:64]
+        if uname and record.get("username") != uname:
+            record["username"] = uname
+            changed = True
+        if changed:
+            self.save()
 
     # ----- per-user chat history (Mongo primary, chats/<user_id>.json mirror) -----
     CHAT_DIR = Path("chats")
@@ -6360,61 +6423,139 @@ async def _broadcast_groups_async(actor_id: int, group_ids: List[int], message: 
     return results
 
 
+_MENTION_HTML_RE = re.compile(r"<\s*/?\s*[abipustrongem]\b|&(?:amp|lt|gt|quot);", re.IGNORECASE)
+
+
+def _tag_all_batches(template: str, members: List[Dict[str, Any]], group_name: str) -> List[str]:
+    """Render tag-all chunks. Pure (no Telegram): every message <= 4096 chars.
+
+    {mention} expands to ALL member mentions for this chunk joined by ", ";
+    without {mention} the mentions prefix the message. {group_name} /
+    {member_count} resolve; per-user tokens become empty (multi-member).
+    HTML templates render tg:// mention links; plain ones render @username
+    or plain names. Literal \\n becomes real newlines.
+    """
+    raw = str(template or "").replace("\\n", "\n")
+    # {mention} in a tag-all template always means clickable tg:// links
+    # (spec: works in text and caption); plain @names only when the operator
+    # wrote no placeholder at all and no HTML.
+    use_html = bool(_MENTION_HTML_RE.search(raw)) or "{mention}" in raw
+    base_values = {
+        "group_name": str(group_name),
+        "member_count": str(len(members)),
+        "first_name": "", "last_name": "", "username": "", "name": "",
+    }
+    skeleton = _render_template(raw, {**base_values, "mention": "\x00MENTIONS\x00"})
+    if use_html:
+        # Escape only the operator's literal text around the mention slot;
+        # our own tg:// links stay real HTML entities.
+        parts = skeleton.split("\x00MENTIONS\x00")
+        rendered_parts = [html.escape(part) for part in parts]
+        head = rendered_parts[0] if rendered_parts else ""
+        tail = rendered_parts[1] if len(rendered_parts) > 1 else ""
+        if "{mention}" not in raw:
+            # No slot: mentions prefix the message.
+            head, tail = "", rendered_parts[0] if rendered_parts else ""
+        def mention_of(member):
+            label = html.escape(str(member.get("first_name") or member.get("username") or member["id"])[:60])
+            return f'<a href="tg://user?id={int(member["id"])}">{label}</a>'
+    else:
+        head, sep, tail = skeleton.partition("\x00MENTIONS\x00")
+        if "{mention}" not in raw:
+            head, tail = "", skeleton
+        def mention_of(member):
+            username = str(member.get("username") or "").strip()
+            if username:
+                return "@" + username.lstrip("@")
+            return str(member.get("first_name") or member.get("id"))
+    prefix = head + ("\n\n" if head.strip() else "")
+    suffix = ("\n\n" + tail) if tail.strip() else ""
+    chunks: List[str] = []
+    current: List[str] = []
+    for member in members:
+        entity = mention_of(member)
+        joined = ", ".join([*current, entity]) if current else entity
+        if current and len(prefix) + len(joined) + len(suffix) > 4096:
+            chunks.append(prefix + ", ".join(current) + suffix)
+            current = [entity]
+        else:
+            current.append(entity)
+    if current or not chunks:
+        chunks.append(prefix + ", ".join(current) + suffix)
+    return chunks
+
+
+async def _resolve_bot_username() -> str:
+    """Real bot username for deep links: live get_me, cached. Never hardcoded."""
+    if not BOT_APP:
+        return ""
+    cached = getattr(BOT_APP, "_bot_username", "") or ""
+    if cached:
+        return cached
+    username = str(getattr(BOT_APP.bot, "username", "") or "")
+    if not username:
+        try:
+            username = str((await BOT_APP.bot.get_me()).username or "")
+        except Exception:
+            username = ""
+    if username:
+        try:
+            BOT_APP._bot_username = username
+        except Exception:
+            pass
+    return username
+
+
 async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message: str,
                                           button_text: str, button_url: str) -> Dict[str, Any]:
-    """Send a group template with every tracked human mentioned in size-safe batches."""
+    """Spec tag-all: {mention} template + auto-split + inline button.
+
+    Targets: member_ids ∪ known_members ∪ owner/operator, deduped, bot
+    excluded. Button URL defaults server-side to the bot deep link when
+    the operator leaves it blank.
+    """
     record = dm.get_group(group_id) or {}
-    members = [item for item in _known_members_of(record)
-               if isinstance(item.get("id"), int) and item["id"] > 0 and not item.get("is_bot")]
-    # Older records may not have is_bot normalized; exclude bots when that field exists.
+    if not BOT_APP:
+        return {"ok": False, "message": "Bot is not connected right now."}
+    bot_id = getattr(BOT_APP.bot, "id", None)
+    if not bot_id:
+        try:
+            bot_id = (await BOT_APP.bot.get_me()).id
+        except Exception:
+            bot_id = None
+    members = _group_tag_targets(record, exclude_ids={bot_id} if bot_id else set())
     if not members:
-        return {"ok": False, "message": "No tracked group members are available yet."}
-    group_name = str((record.get("business") or {}).get("name") or group_id)
-    message = html.escape(_render_template(
-        message, {"group_name": group_name, "member_count": str(len(members))}
-    ))
+        return {"ok": False, "message": "No known group members yet — Sync members from Telegram first, ya members ko event se track hone dein."}
+    group_name = str((record.get("business") or {}).get("name") or (record.get("stats") or {}).get("title") or group_id)
     button_url = _public_http_url(button_url)
     if not button_url:
-        return {"ok": False, "message": "Enter a public http(s) URL for the inline button."}
+        username = await _resolve_bot_username()
+        if username:
+            button_url = f"https://t.me/{username}?start=welcome_{abs(int(group_id))}"
+        else:
+            return {"ok": False, "message": "Bot username resolve nahi hua — button URL manually dein."}
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(button_text, url=button_url)]])
-    base = message.strip()
-    base_len = len(base) + 2
-    max_mentions_chars = max(300, 3900 - base_len)
-    batches: List[List[Dict[str, Any]]] = []
-    current: List[Dict[str, Any]] = []
-    current_chars = 0
-    for member in members:
-        label = html.escape(str(member.get("first_name") or member.get("username") or member["id"])[:60])
-        entity = f'<a href="tg://user?id={int(member["id"])}">{label}</a>'
-        if current and (len(current) >= 45 or current_chars + len(entity) + 1 > max_mentions_chars):
-            batches.append(current)
-            current, current_chars = [], 0
-        current.append({"html": entity, "id": int(member["id"])})
-        current_chars += len(entity) + 1
-    if current:
-        batches.append(current)
-
+    chunks = _tag_all_batches(message, members, group_name)
     results = []
-    for index, batch in enumerate(batches, 1):
-        mention_html = " ".join(item["html"] for item in batch)
-        suffix = f"\n\n{mention_html}"
-        if len(batches) > 1:
-            suffix += f"\n\n({index}/{len(batches)})"
+    for chunk in chunks:
         try:
             sent = await BOT_APP.bot.send_message(
-                chat_id=group_id, text=base + suffix, parse_mode="HTML", reply_markup=keyboard
+                chat_id=group_id, text=chunk, parse_mode="HTML", reply_markup=keyboard
             )
             results.append({"ok": True, "message_id": getattr(sent, "message_id", None),
-                            "mentions": len(batch)})
+                            "chars": len(chunk)})
         except Exception as e:
-            results.append({"ok": False, "mentions": 0, "error": str(e)[:200]})
+            results.append({"ok": False, "chars": len(chunk), "error": str(e)[:200]})
         await asyncio.sleep(0.08)
-    total_sent = sum(int(item.get("mentions") or 0) for item in results if item.get("ok"))
+    sent_ok = sum(1 for item in results if item.get("ok"))
+    # Mentions per chunk are reconstructible: success means all targets tagged.
+    total_sent = len(members) if sent_ok == len(results) else 0
     dm.audit("group_mentions_broadcast", actor_id, str(group_id),
-             f"mentions={total_sent}/{len(members)} batches={len(batches)}")
-    return {"ok": total_sent == len(members), "group_id": group_id,
-            "known_members": len(members), "mentioned": total_sent,
-            "batches": results}
+             f"tagged={total_sent}/{len(members)} messages={len(results)}")
+    return {"ok": sent_ok == len(results), "group_id": group_id,
+            "known_members": len(members), "tagged": total_sent,
+            "mentioned": total_sent, "messages": len(results),
+            "batches": results, "button_url": button_url}
 
 
 async def _broadcast_users_async(actor_id: int,
@@ -6463,6 +6604,140 @@ def _run_bot_coro(coro):
         if future is not None and not future.done():
             future.cancel()
         return None
+
+
+async def _mtproto_participants(api_id: int, api_hash: str, bot_token: str,
+                                chat_id: int) -> List[Dict[str, Any]]:
+    """List supergroup humans over MTProto (bot token login, no session file).
+
+    Returns [{id, first_name, last_name, username}] with bots skipped.
+    Raises Telethon errors for the endpoint's error mapping. Disconnects
+    in finally. Kept isolated so tests can mock it.
+    """
+    from telethon import TelegramClient, utils
+    from telethon.sessions import MemorySession
+
+    client = TelegramClient(MemorySession(), int(api_id), str(api_hash),
+                            receive_updates=False, flood_sleep_threshold=0)
+    try:
+        await client.start(bot_token=bot_token)
+        entity = None
+        try:
+            entity = await client.get_entity(chat_id)
+        except Exception:
+            entity = None
+        if entity is None:
+            async for dialog in client.iter_dialogs():
+                if utils.get_peer_id(dialog.entity) == chat_id:
+                    entity = dialog.entity
+                    break
+        if entity is None:
+            entity = await client.get_input_entity(chat_id)
+        participants: List[Dict[str, Any]] = []
+        async for user in client.iter_participants(entity):
+            if getattr(user, "bot", False):
+                continue
+            participants.append({
+                "id": int(user.id),
+                "first_name": str(getattr(user, "first_name", "") or ""),
+                "last_name": str(getattr(user, "last_name", "") or ""),
+                "username": str(getattr(user, "username", "") or ""),
+            })
+        return participants
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
+    """Sync all humans of one supergroup via MTProto; merge into member_ids."""
+    record = dm.get_group(group_id)
+    if not record:
+        return {"ok": False, "code": 404, "message": "Group unknown hai — pehle group ko bot me observe/assign karein."}
+    cfg = dm.get_mtproto_config()
+    # Hash read from stored state directly — get_mtproto_config() never carries it.
+    stored = dm.data.get("mtproto") if isinstance(dm.data.get("mtproto"), dict) else {}
+    api_id, api_hash = int(cfg.get("api_id") or 0), str(stored.get("api_hash") or "").strip()
+    if not api_id or not api_hash:
+        return {"ok": False, "code": 400,
+                "message": "MTProto api_id/hash configured nahi hai — Settings me Group member sync card se bharein."}
+    if not TELEGRAM_TOKEN:
+        return {"ok": False, "code": 503, "message": "Bot token server config me nahi mila."}
+    bot_username = ""
+    try:
+        from telethon.errors import (ApiIdInvalidError,
+                                     ChannelInvalidError, ChannelPrivateError,
+                                     ChatAdminRequiredError, FloodWaitError)
+        # Telethon versions name the hash error differently (HashInvalidError /
+        # ApiHashInvalidError) — accept whichever exists.
+        try:
+            from telethon.errors import ApiHashInvalidError  # type: ignore
+        except ImportError:
+            from telethon.errors import HashInvalidError as ApiHashInvalidError  # type: ignore
+    except Exception:
+        return {"ok": False, "code": 503, "message": "Telethon import nahi hua — pip install telethon karein."}
+    bot_id = None
+    if BOT_APP:
+        bot_id = getattr(BOT_APP.bot, "id", None)
+    try:
+        participants = _run_bot_coro(_mtproto_participants(api_id, api_hash, TELEGRAM_TOKEN, int(group_id)))
+    except FloodWaitError as e:
+        return {"ok": False, "code": 429, "message": f"Telegram flood wait — {int(getattr(e, 'seconds', 0) or 0)}s baad dobara try karein."}
+    except ChatAdminRequiredError:
+        return {"ok": False, "code": 403, "message": "Bot admin hona chahiye is group me (MTProto participants ke liye)."}
+    except (ApiIdInvalidError, ApiHashInvalidError):
+        return {"ok": False, "code": 400, "message": "api_id/hash galat hai — my.telegram.org/apps se sahi values save karein."}
+    except (ChannelInvalidError, ChannelPrivateError):
+        return {"ok": False, "code": 400, "message": "Bot is group ka member/admin hai? Chat resolve nahi hui."}
+    except Exception as e:
+        return {"ok": False, "code": 500, "message": f"Sync fail: {str(e)[:200]}"}
+    if participants is None:
+        return {"ok": False, "code": 503, "message": "Bot loop reachable nahi — kuch der baad dobara try karein."}
+    humans = [p for p in participants
+              if isinstance(p, dict) and isinstance(p.get("id"), int) and p["id"] > 0
+              and p["id"] != bot_id]
+    with dm._lock:
+        record = dm.get_group(group_id) or {}
+        existing = record.get("member_ids")
+        if not isinstance(existing, list):
+            existing = []
+        known = {str(item) for item in existing}
+        known.update(str(item["id"]) for item in _known_members_of(record))
+        added = 0
+        for person in humans:
+            uid = int(person["id"])
+            key = str(uid)
+            if key not in known:
+                existing.append(key)
+                known.add(key)
+                added += 1
+            full_name = " ".join(part for part in (person.get("first_name") or "", person.get("last_name") or "") if part).strip()
+            members = record.setdefault("known_members", {})
+            if not isinstance(members, dict):
+                members = record["known_members"] = {}
+            entry = members.get(key) if isinstance(members.get(key), dict) else {}
+            entry.update({
+                "id": uid,
+                "first_name": str(person.get("first_name") or entry.get("first_name") or "")[:100],
+                "username": str(person.get("username") or entry.get("username") or "")[:100],
+                "is_bot": False,
+                "last_seen": entry.get("last_seen") or datetime.now().isoformat(timespec="seconds"),
+                "source": "mtproto_sync",
+            })
+            members[key] = entry
+        record["member_ids"] = existing[-1000:]
+        dm.audit("group_members_synced", actor_id, str(group_id),
+                 f"fetched={len(humans)} added={added} known={len(record['member_ids'])}")
+    # Identities into the users directory (display only; never grants roles).
+    for person in humans:
+        full_name = " ".join(part for part in (person.get("first_name") or "", person.get("last_name") or "") if part).strip()
+        if full_name or person.get("username"):
+            dm.set_user_identity(person["id"], full_name, str(person.get("username") or ""))
+    dm.save()
+    return {"ok": True, "synced": len(humans), "added": added,
+            "known": len((dm.get_group(group_id) or {}).get("member_ids") or [])}
 
 
 # ----- Dashboard-only helpers (read real data; never invent Telegram facts) -----
@@ -6524,10 +6799,19 @@ def _known_members_of(record: Dict[str, Any]) -> List[Dict[str, Any]]:
     return result
 
 
-def track_group_member(chat: Any, user: Any) -> None:
-    """Persist only members observed in real Telegram updates; never infer group membership."""
+def track_group_member(chat: Any, user: Any, source: str = "message_update") -> None:
+    """Persist only members observed in real Telegram updates; never infer membership.
+
+    Event fallback alongside MTProto sync: content senders, joiners (incl. the
+    adder on a service message), and leavers. Bots are never recorded as tag
+    targets.
+    """
     if (not chat or chat.type not in ("group", "supergroup") or not user
             or getattr(user, "is_bot", False)):
+        return
+    try:
+        uid = int(user.id)
+    except (AttributeError, TypeError, ValueError):
         return
     record = dm.observe_group(chat.id, getattr(chat, "title", "") or "")
     if record is None:
@@ -6535,7 +6819,7 @@ def track_group_member(chat: Any, user: Any) -> None:
     members = record.setdefault("known_members", {})
     if not isinstance(members, dict):
         members = record["known_members"] = {}
-    key = str(int(user.id))
+    key = str(uid)
     now = datetime.now()
     old = members.get(key) if isinstance(members.get(key), dict) else {}
     try:
@@ -6545,15 +6829,102 @@ def track_group_member(chat: Any, user: Any) -> None:
         due = True
     current_name = str(getattr(user, "first_name", "") or "")[:100]
     current_username = str(getattr(user, "username", "") or "")[:100]
-    if (due or old.get("first_name") != current_name or old.get("username") != current_username
-            or old.get("is_bot") is not False):
+    changed = (due or old.get("first_name") != current_name
+               or old.get("username") != current_username or old.get("is_bot") is not False)
+    if changed:
         members[key] = {
-            "id": int(user.id), "first_name": current_name,
+            "id": uid, "first_name": current_name,
             "username": current_username, "is_bot": False,
             "last_seen": now.isoformat(timespec="seconds"),
-            "source": "message_update",
+            "source": str(source or "message_update")[:40],
         }
+    member_ids = record.get("member_ids")
+    if not isinstance(member_ids, list):
+        member_ids = record["member_ids"] = []
+    if key not in member_ids and uid not in member_ids:
+        member_ids.append(key)
+        changed = True
+    if changed:
         dm.save()
+
+
+def untrack_group_member(chat: Any, user_id: Any) -> None:
+    """Leave/kick: drop from known members + member_ids so tags skip them."""
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return
+    record = dm.get_group(chat.id)
+    if not record:
+        return
+    changed = False
+    members = record.get("known_members")
+    if isinstance(members, dict) and str(uid) in members:
+        del members[str(uid)]
+        changed = True
+    member_ids = record.get("member_ids")
+    if isinstance(member_ids, list):
+        kept = [item for item in member_ids if str(item) != str(uid)]
+        if len(kept) != len(member_ids):
+            record["member_ids"] = kept
+            changed = True
+    if changed:
+        dm.save()
+
+
+def _group_tag_targets(record: Dict[str, Any], exclude_ids=frozenset()) -> List[Dict[str, Any]]:
+    """Tag targets: member_ids ∪ known_members ∪ owner/operator, deduped, no bots.
+
+    Profiles prefer the known_members entry, fall back to the users directory
+    (identity recorded by MTProto sync via set_user_identity), then bare id.
+    """
+    targets: Dict[int, Dict[str, Any]] = {}
+    skip = {int(item) for item in (exclude_ids or []) if str(item).lstrip("-").isdigit()}
+    for item in _known_members_of(record or {}):
+        if item.get("is_bot"):
+            continue
+        uid = item.get("id")
+        if not isinstance(uid, int) or uid <= 0 or uid in skip:
+            continue
+        targets[uid] = {
+            "id": uid,
+            "first_name": str(item.get("first_name") or ""),
+            "username": str(item.get("username") or ""),
+            "is_bot": False,
+        }
+    raw_ids = (record or {}).get("member_ids")
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            try:
+                uid = int(item)
+            except (TypeError, ValueError):
+                continue
+            if uid <= 0 or uid in skip or uid in targets:
+                continue
+            profile = (dm.data.get("users") or {}).get(str(uid)) or {}
+            targets[uid] = {
+                "id": uid,
+                "first_name": str(profile.get("first_name") or "") if isinstance(profile, dict) else "",
+                "username": str(profile.get("username") or "") if isinstance(profile, dict) else "",
+                "is_bot": False,
+            }
+    for key in ("owner_id", "operator_id"):
+        try:
+            uid = int((record or {}).get(key))
+        except (TypeError, ValueError):
+            continue
+        if uid <= 0 or uid in skip or uid in targets:
+            continue
+        profile = (dm.data.get("users") or {}).get(str(uid)) or {}
+        targets[uid] = {
+            "id": uid,
+            "first_name": str(profile.get("first_name") or "") if isinstance(profile, dict) else "",
+            "username": str(profile.get("username") or "") if isinstance(profile, dict) else "",
+            "is_bot": False,
+        }
+    return list(targets.values())
 
 
 def _scoped_audit_entries(session: Dict[str, Any], limit: int = 15) -> List[Dict[str, Any]]:
@@ -7454,11 +7825,15 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             if not session or session["role"] != "master":
                 return self._unauthorized()
             cfg = dm.get_ai_config()
+            mt = dm.get_mtproto_config()
             self._json(200, {
                 "ok": True,
                 "endpoint": cfg.get("endpoint") or "",
                 "model": cfg.get("model") or "",
                 "has_key": bool(cfg.get("api_key")),
+                # MTProto: api_id is safe to show; hash is write-only (has_hash only).
+                "mtproto_api_id": mt.get("api_id") or "",
+                "mtproto_has_hash": bool(mt.get("has_hash")),
             })
             return
         if path.startswith("/api/"):
@@ -8068,6 +8443,17 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                 })
             except Exception as e:
                 return self._json(500, {"ok": False, "message": str(e)[:300]})
+        if path == "/api/mtproto/config":
+            session = self._auth()
+            if not session or session["role"] != "master":
+                return self._unauthorized()
+            cfg = dm.save_mtproto_config(data.get("api_id", ""), str(data.get("api_hash") or ""))
+            self._json(200, {
+                "ok": True, "message": "MTProto settings saved.",
+                "mtproto_api_id": cfg.get("api_id") or "",
+                "mtproto_has_hash": bool(cfg.get("has_hash")),
+            })
+            return
         if path == "/api/config":
             session = self._auth()
             if not session or session["role"] != "master":
@@ -8166,21 +8552,81 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                     return self._json(400, {"ok": False, "message": "Valid group_id is required."})
                 if group_id not in session["group_ids"]:
                     return self._json(403, {"ok": False, "message": "This group is outside your scope."})
+                record = dm.get_group(group_id) or {}
+                settings = record.get("settings") if isinstance(record.get("settings"), dict) else {}
+                if settings.get("bot_muted"):
+                    return self._json(400, {"ok": False, "message": "Is group me bot muted hai — tag-all band hai."})
                 message = str(data.get("message") or "").strip()
-                button_text = re.sub(r"[\r\n\x00-\x1f]", " ", str(data.get("button_text") or "")).strip()
+                button_text = re.sub(r"[\r\n\x00-\x1f]", " ", str(data.get("button_text") or data.get("button_label") or "")).strip()
                 button_url = str(data.get("button_url") or "").strip()
+                if not button_text:
+                    button_text = str((record.get("business") or {}).get("welcome_button_label") or "").strip()
+                if not button_text:
+                    button_text = "Jazmin se baat kro 💬"
                 if not message:
                     return self._json(400, {"ok": False, "message": "Message template is required."})
                 if len(message) > 1800:
                     return self._json(400, {"ok": False, "message": "Template is too long (1800 characters max)."})
-                if not button_text or len(button_text) > 64:
+                if len(button_text) > 64:
                     return self._json(400, {"ok": False, "message": "Inline button text must be 1-64 characters."})
-                if not _public_http_url(button_url):
+                if button_url and not _public_http_url(button_url):
                     return self._json(400, {"ok": False, "message": "Inline button needs a public http(s) URL."})
                 if not BOT_APP:
                     return self._json(503, {"ok": False, "message": "Bot is not connected; nothing was sent."})
                 result = _run_bot_coro(_broadcast_group_mentions_async(
                     int(session["user_id"]), group_id, message, button_text, button_url
+                ))
+                if result is None:
+                    return self._json(503, {"ok": False, "message": "Telegram send timed out."})
+                if result.get("message"):
+                    return self._json(400, result)
+                return self._json(200 if result.get("ok") else 207, result)
+            except Exception as e:
+                return self._json(500, {"ok": False, "message": str(e)[:300]})
+        if path.startswith("/api/groups/") and path.endswith("/sync-members"):
+            try:
+                session = self._auth()
+                if not session:
+                    return self._unauthorized()
+                raw_id = path.split("/")[3] if len(path.split("/")) > 3 else ""
+                try:
+                    group_id = int(raw_id)
+                except (TypeError, ValueError):
+                    return self._json(400, {"ok": False, "message": "Valid group id is required."})
+                if group_id not in session["group_ids"]:
+                    return self._json(403, {"ok": False, "message": "This group is outside your scope."})
+                result = _sync_group_members(int(session["user_id"]), group_id)
+                return self._json(int(result.get("code") or 200), result)
+            except Exception as e:
+                return self._json(500, {"ok": False, "message": str(e)[:300]})
+        if path.startswith("/api/groups/") and path.endswith("/tag-all"):
+            try:
+                session = self._auth()
+                if not session:
+                    return self._unauthorized()
+                raw_id = path.split("/")[3] if len(path.split("/")) > 3 else ""
+                try:
+                    group_id = int(raw_id)
+                except (TypeError, ValueError):
+                    return self._json(400, {"ok": False, "message": "Valid group id is required."})
+                if group_id not in session["group_ids"]:
+                    return self._json(403, {"ok": False, "message": "This group is outside your scope."})
+                record = dm.get_group(group_id) or {}
+                settings = record.get("settings") if isinstance(record.get("settings"), dict) else {}
+                if settings.get("bot_muted"):
+                    return self._json(400, {"ok": False, "message": "Is group me bot muted hai — tag-all band hai."})
+                message = str(data.get("text") or data.get("message") or "").strip()
+                button_text = re.sub(r"[\r\n\x00-\x1f]", " ", str(data.get("button_label") or data.get("button_text") or "")).strip()
+                if not button_text:
+                    button_text = str((record.get("business") or {}).get("welcome_button_label") or "").strip() or "Jazmin se baat kro 💬"
+                if not message:
+                    return self._json(400, {"ok": False, "message": "Message template is required."})
+                if len(button_text) > 64:
+                    return self._json(400, {"ok": False, "message": "Inline button text must be 1-64 characters."})
+                if not BOT_APP:
+                    return self._json(503, {"ok": False, "message": "Bot is not connected; nothing was sent."})
+                result = _run_bot_coro(_broadcast_group_mentions_async(
+                    int(session["user_id"]), group_id, message, button_text, ""
                 ))
                 if result is None:
                     return self._json(503, {"ok": False, "message": "Telegram send timed out."})
