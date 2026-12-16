@@ -6166,42 +6166,35 @@ def _tag_all_batches(template: str, members: List[Dict[str, Any]], group_name: s
     {mention} expands to ALL member mentions for this chunk joined by ", ";
     without {mention} the mentions prefix the message. {group_name} /
     {member_count} resolve; per-user tokens become empty (multi-member).
-    HTML templates render tg:// mention links; plain ones render @username
-    or plain names. Literal \\n becomes real newlines.
+    EVERY member is always rendered as an HTML tg://user?id= link — including
+    members WITHOUT a username (label = first_name, or the numeric id when
+    even the name is unknown). Plain @username/name text never pings anyone,
+    so it is never used for tag-all. Literal \\n becomes real newlines.
     """
     raw = str(template or "").replace("\\n", "\n")
-    # {mention} in a tag-all template always means clickable tg:// links
-    # (spec: works in text and caption); plain @names only when the operator
-    # wrote no placeholder at all and no HTML.
-    use_html = bool(_MENTION_HTML_RE.search(raw)) or "{mention}" in raw
     base_values = {
         "group_name": str(group_name),
         "member_count": str(len(members)),
         "first_name": "", "last_name": "", "username": "", "name": "",
     }
     skeleton = _render_template(raw, {**base_values, "mention": "\x00MENTIONS\x00"})
-    if use_html:
-        # Escape only the operator's literal text around the mention slot;
-        # our own tg:// links stay real HTML entities.
-        parts = skeleton.split("\x00MENTIONS\x00")
-        rendered_parts = [html.escape(part) for part in parts]
-        head = rendered_parts[0] if rendered_parts else ""
-        tail = rendered_parts[1] if len(rendered_parts) > 1 else ""
-        if "{mention}" not in raw:
-            # No slot: mentions prefix the message.
-            head, tail = "", rendered_parts[0] if rendered_parts else ""
-        def mention_of(member):
-            label = html.escape(str(member.get("first_name") or member.get("username") or member["id"])[:60])
-            return f'<a href="tg://user?id={int(member["id"])}">{label}</a>'
-    else:
-        head, sep, tail = skeleton.partition("\x00MENTIONS\x00")
-        if "{mention}" not in raw:
-            head, tail = "", skeleton
-        def mention_of(member):
-            username = str(member.get("username") or "").strip()
-            if username:
-                return "@" + username.lstrip("@")
-            return str(member.get("first_name") or member.get("id"))
+    # Always HTML here (see docstring): escape only the operator's literal
+    # text around the mention slot; our tg:// links stay real entities.
+    parts = skeleton.split("\x00MENTIONS\x00")
+    rendered_parts = [html.escape(part) for part in parts]
+    head = rendered_parts[0] if rendered_parts else ""
+    tail = rendered_parts[1] if len(rendered_parts) > 1 else ""
+    if "{mention}" not in raw:
+        # No slot: mentions prefix the message.
+        head, tail = "", rendered_parts[0] if rendered_parts else ""
+
+    def mention_of(member):
+        # Label priority: first_name -> username -> numeric id. The href is
+        # ALWAYS the user id, so members without a username still get a real
+        # clickable mention (this was the "bina username mention nahi hota" bug:
+        # the plain branch emitted @username / bare name text, which never pings).
+        label = str(member.get("first_name") or member.get("username") or member["id"])[:60]
+        return f'<a href="tg://user?id={int(member["id"])}">{html.escape(label)}</a>'
     prefix = head + ("\n\n" if head.strip() else "")
     suffix = ("\n\n" + tail) if tail.strip() else ""
     chunks: List[str] = []

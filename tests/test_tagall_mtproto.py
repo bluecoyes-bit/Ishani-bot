@@ -44,9 +44,19 @@ def test_chunking_200_members():
 def test_chunking_no_placeholder_prefix_and_plain():
     members = [{"id": 42, "first_name": "Asha", "username": "asha"}]
     chunks = bot._tag_all_batches("Hello group", members, "G")
-    check("plain template prefixes plain mention", chunks[0].startswith("@asha"), chunks)
+    check("plain template prefixes tg mention (never @text)",
+          chunks[0].startswith('<a href="tg://user?id=42">Asha</a>'), chunks)
     html_chunks = bot._tag_all_batches("<b>Hello</b>", members, "G")
     check("html template uses tg link prefix", 'href="tg://user?id=42"' in html_chunks[0], html_chunks)
+    # NO-USERNAME members must still be real mentions via tg://user?id=.
+    no_user = [
+        {"id": 111, "first_name": "NoUserName", "username": ""},
+        {"id": 333, "first_name": "", "username": ""},
+    ]
+    plain = bot._tag_all_batches("Namaste sabko!", no_user, "G")[0]
+    check("no-username member mentioned by id link", '<a href="tg://user?id=111">NoUserName</a>' in plain, plain)
+    check("nameless member mentioned by bare id link", '<a href="tg://user?id=333">333</a>' in plain, plain)
+    check("no bare @text mentions", "@" not in plain.split("\n\n")[0], plain)
 
 
 def test_sync_merges_and_hash_never_leaks():
