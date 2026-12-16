@@ -2806,264 +2806,6 @@ def apply_admin_link_controls(reply: str) -> str:
     return "\n".join(line for line in lines if line).strip()
 
 
-# ================= ADMIN PANEL =================
-_ADMIN_COMMANDS_TEXT = (
-    "<b>📋 Sab Commands — Details</b>\n\n"
-    "<b>👤 Sab users:</b>\n"
-    "<code>/start</code> — Bot shuru karein / welcome message.\n"
-    "<code>/help</code> — Command list aur examples.\n"
-    "<code>/pdf</code>, <code>/document</code>, <code>/details</code> — Upload kiya document/photo maangein.\n"
-    "<code>/search &lt;query&gt;</code> — Free web search (DuckDuckGo, bina API key). Titles, chhoti summaries aur clickable link. Limit: 8 searches / minute / user.\n"
-    "<code>/accept &lt;token&gt;</code> — Group Owner invitation accept karein (sirf private chat).\n"
-    "<code>/mygroups</code> — Sirf apne assigned groups dekhein.\n\n"
-    "<b>🛠️ Normal language (sab users):</b>\n"
-    "• 'latest news kya hai?' / 'search the web for X' → web search; URL bhejein to page read.\n"
-    "• 'create an image of a sunrise' → image generate karke yahin bhejti hoon (image API configured ho to).\n"
-    "• 'prepare a report from file' / 'read notes.txt' → file analysis; 'write a file' → safe file creation.\n"
-    "• 'calculate 125*8+49' → chhota sandboxed calculation (import/file/network/shell nahi).\n"
-    "• 'remind me in 30 minutes' / 'schedule for tomorrow 9:30' → reminder.\n"
-    "• 'yaad rakho...' / 'what do you remember about me?' → private memory.\n"
-    "• 'check admin status of my groups' → real Telegram group stats.\n"
-    "• 'generate a python script for CSV' → review ke liye file banegi, execute nahi hogi.\n\n"
-    "Tools apne aap choose hoti hain — koi alag mode nahi. Broadcast, delete aur sensitive group changes ke liye approval mangti hoon.\n\n"
-    "<b>🛡️ Master Admin:</b>\n"
-    "<code>/panel</code> — Ye admin panel.\n"
-    "<code>/learn &lt;instruction&gt;</code> — Seekhao / badlo / bhoolo (pehle confirmation mangta hai).\n"
-    "<code>/learn what have you learned?</code> — Saved lessons aur link rules dekhein.\n"
-    "<code>/assign &lt;user_id|@username&gt; [group_id]</code> — Group Owner invite; token private chat me bheja jata hai.\n"
-    "<code>/owners</code> — Owners aur pending invitations.\n"
-    "<code>/verifygroup &lt;group_id&gt;</code> — Pending group verify karein.\n"
-    "<code>/webtoken</code> — Dashboard token (30 din, sirf private chat).\n"
-    "<code>/assigngroup &lt;operator_id&gt; &lt;group_id&gt;</code> / <code>/unassigngroup &lt;group_id&gt;</code> — Direct assignment (legacy).\n"
-    "<code>/stop</code> — Bot band karein.\n\n"
-    "<b>👥 Group Owner / Operator:</b>\n"
-    "<code>/registergroup</code> — Current group register karein (group me chalayein).\n"
-    "<code>/grouppanel</code> — Sirf apne groups.\n"
-    "<code>/groupset &lt;key&gt; &lt;value&gt;</code> — Sirf apne group ki setting badlein.\n\n"
-    "<b>🌐 Dashboard (browser):</b>\n"
-    "<code>/</code> AI settings · <code>/groups</code> group management · <code>/health</code> uptime.\n"
-    "Token <code>/webtoken</code> se ya env <code>WEB_TOKEN</code> se.\n\n"
-    "<i>Search completely free hai. Search unavailable hone par bot honestly batata hai — kuch invent nahi karta.</i>"
-)
-
-
-def _panel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📄 Upload Document", callback_data="admin_upload"),
-            InlineKeyboardButton("📢 Broadcast", callback_data="admin_broadcast"),
-        ],
-        [
-            InlineKeyboardButton("🔇 Mute Bot", callback_data="admin_mute"),
-            InlineKeyboardButton("🔊 Unmute Bot", callback_data="admin_unmute"),
-        ],
-        [
-            InlineKeyboardButton("📊 Stats", callback_data="admin_stats"),
-            InlineKeyboardButton("🔍 Web Search", callback_data="admin_search"),
-        ],
-        [
-            InlineKeyboardButton("📋 All Commands", callback_data="admin_commands"),
-            InlineKeyboardButton("👥 Groups & Owners", callback_data="admin_groups"),
-        ],
-        [
-            InlineKeyboardButton("🎓 Learn / Persona", callback_data="admin_learn"),
-            InlineKeyboardButton("🔐 Dashboard Token", callback_data="admin_token"),
-        ],
-        [InlineKeyboardButton("❓ Help", callback_data="admin_help")],
-    ])
-
-
-def _panel_back() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("« Back to Panel", callback_data="admin_back")]])
-
-
-async def admin_panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show admin panel with inline buttons"""
-    if update.effective_user.id != ADMIN_ID:
-        await update.message.reply_text("❌ Admin only!")
-        return
-    await update.message.reply_text(
-        "🎛️ <b>Admin Panel</b>\n\nChoose an action — har button ke saath details milti hain. "
-        "Sab commands ki list ke liye <b>📋 All Commands</b> dabayein.",
-        reply_markup=_panel_keyboard(),
-        parse_mode="HTML",
-    )
-
-
-async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle admin panel button clicks"""
-    query = update.callback_query
-    await query.answer()
-
-    if query.from_user.id != ADMIN_ID:
-        await query.edit_message_text("❌ Admin only!")
-        return
-
-    action = query.data
-
-    if action == "admin_back":
-        await query.edit_message_text(
-            "🎛️ <b>Admin Panel</b>\n\nChoose an action:",
-            reply_markup=_panel_keyboard(), parse_mode="HTML",
-        )
-    elif action == "admin_upload":
-        context.user_data['awaiting_search'] = False
-        await query.edit_message_text(
-            "📁 Send a PDF, document, or photo. Add a caption describing what it contains so I can send the right file when users ask.\n\n<code>cancel</code> likhkar wapas aa sakte hain.",
-            parse_mode="HTML",
-        )
-        context.user_data['awaiting_document'] = True
-    elif action == "admin_broadcast":
-        context.user_data['awaiting_search'] = False
-        await query.edit_message_text("📝 Send the message to broadcast to all users.")
-        context.user_data['awaiting_broadcast'] = True
-    elif action == "admin_search":
-        context.user_data['awaiting_document'] = False
-        context.user_data['awaiting_broadcast'] = False
-        await query.edit_message_text(
-            "🔍 <b>Free Web Search</b>\n\nSearch query likhein (ya URL paste karein). Main DuckDuckGo se "
-            "titles, chhoti summaries aur clickable source links bhejunga. Agar 'summarize' bolein to "
-            "top page read karke AI se summary banaunga.\n\nLimit: 8 searches / minute. "
-            "Band karne ke liye <code>cancel</code> likhein.",
-            parse_mode="HTML",
-        )
-        context.user_data['awaiting_search'] = True
-    elif action == "admin_commands":
-        await query.edit_message_text(_ADMIN_COMMANDS_TEXT, parse_mode="HTML", reply_markup=_panel_back())
-    elif action == "admin_groups":
-        await query.edit_message_text(
-            "<b>👥 Groups &amp; Owners</b>\n\n"
-            "<code>/assign &lt;user_id|@username&gt; [group_id]</code> — Master Owner secure invitation banata hai (token 7 din valid, hash ke saath store).\n"
-            "<code>/accept &lt;token&gt;</code> — Invitation accept karke Group Owner bante hain.\n"
-            "<code>/registergroup</code> — Group me chalayein; Telegram admin status verify hota hai.\n"
-            "<code>/verifygroup &lt;group_id&gt;</code> — Master pending registration verify karta hai.\n"
-            "<code>/owners</code> — Owners + pending invitations.\n"
-            "<code>/mygroups</code> — Owner ko sirf apne groups dikhte hain.\n"
-            "<code>/grouppanel</code> / <code>/groupset</code> — Owner sirf apne group ki settings badal sakta hai.\n"
-            "<code>/assigngroup</code> / <code>/unassigngroup</code> — Direct assignment (legacy).\n\n"
-            "Dashboard par <code>/groups</code> page role-scoped hota hai — owner doosre group ke details nahi dekh sakta.",
-            parse_mode="HTML", reply_markup=_panel_back(),
-        )
-    elif action == "admin_learn":
-        await query.edit_message_text(
-            "<b>🎓 Learn / Persona</b>\n\n"
-            "<code>/learn</code> — Instruction poochega, phir confirm karega. Confirm hone tak kuch save nahi hota.\n"
-            "<code>/learn Always reply in Hinglish.</code> — Naya shared lesson.\n"
-            "<code>/learn what have you learned?</code> — Saved lessons + link rules.\n"
-            "<code>/learn forget last lesson</code> — Aakhri lesson hatao.\n"
-            "<code>/learn forget all</code> — Saare lessons + link rules hatao.\n"
-            "<code>/learn replace X with Y</code> — Existing lesson badlo.\n"
-            "<code>/learn no links please</code> / <code>/learn allow links</code> — Link restrictions.\n\n"
-            "Base <code>master_prompt</code> hamesha preserved rehta hai. Sirf master admin /learn use kar sakta hai.",
-            parse_mode="HTML", reply_markup=_panel_back(),
-        )
-    elif action == "admin_token":
-        await query.edit_message_text(
-            "<b>🔐 Dashboard Token</b>\n\n"
-            "<code>/webtoken</code> — Private chat me 30-din ka scoped token deta hai. Master sab groups dekhta hai; "
-            "Group Owner sirf apne.\n"
-            "Token browser me <code>/groups</code> page par 'Token' field me paste karein.\n"
-            "Optional: env <code>WEB_TOKEN</code> se master token set kar sakte hain.\n"
-            "Tokens hash karke store hote hain; kisi ke saath share na karein.\n\n"
-            "Dashboard routes: <code>/</code> AI settings · <code>/groups</code> · <code>/health</code>.",
-            parse_mode="HTML", reply_markup=_panel_back(),
-        )
-    elif action == "admin_help":
-        await query.edit_message_text(_ADMIN_COMMANDS_TEXT, parse_mode="HTML", reply_markup=_panel_back())
-    elif action == "admin_mute":
-        context.user_data['awaiting_search'] = False
-        dm.set_bot_muted(True)
-        await query.edit_message_text("🔇 Bot muted successfully.", reply_markup=_panel_back())
-    elif action == "admin_unmute":
-        context.user_data['awaiting_search'] = False
-        dm.set_bot_muted(False)
-        await query.edit_message_text("🔊 Bot unmuted successfully.", reply_markup=_panel_back())
-    elif action == "admin_stats":
-        stats = dm.get_stats()
-        users_count = len(dm.data.get('users') or {})
-        search_count = len(_search_calls)
-        stats_text = (
-            f"📊 <b>Bot Statistics</b>\n\n"
-            f"Total Messages: {stats.get('total_messages', 0)}\n"
-            f"Total Users: {users_count}\n"
-            f"Total Broadcasts: {stats.get('total_broadcasts', 0)}\n"
-            f"Search users (last hour): {search_count}\n"
-            f"Search limit: {SEARCH_RATE_LIMIT} per {SEARCH_RATE_WINDOW_SECONDS}s per user"
-        )
-        await query.edit_message_text(stats_text, parse_mode="HTML", reply_markup=_panel_back())
-
-
-async def handle_panel_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin panel se triggered web search query handle karein."""
-    message = update.effective_message
-    if not message or not message.text or update.effective_user.id != ADMIN_ID:
-        return
-    if not context.user_data.get('awaiting_search'):
-        return
-    query = message.text.strip()
-    if query.lower() in ("cancel", "/cancel"):
-        context.user_data['awaiting_search'] = False
-        await message.reply_text("🔍 Search cancel ho gaya.")
-        raise ApplicationHandlerStop
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
-    url_match = re.search(r"https?://[^\s<>]+", query)
-    page_url = url_match.group(0).rstrip(".,!?;:)\"]'") if url_match else ""
-    page_question = re.sub(r"https?://[^\s<>]+", " ", query).strip() if page_url else query
-    reply = await _run_web_search(page_question, update.effective_user.id,
-                                  summarize=bool(page_url) or _wants_summary(query), url=page_url)
-    context.user_data['awaiting_search'] = False
-    await message.reply_text(reply[:3500], parse_mode="HTML", disable_web_page_preview=True)
-    raise ApplicationHandlerStop
-
-# ========== DOCUMENT UPLOAD HANDLER ==========
-async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Save an admin's PDF, other document, or photo for matching user requests."""
-    message = update.effective_message
-    if update.effective_user.id != ADMIN_ID or not message:
-        return
-    if not context.user_data.get('awaiting_document'):
-        return
-    if message.document:
-        file_id = message.document.file_id
-        name = message.document.file_name or "document"
-        kind = "document"
-    elif message.photo:
-        file_id = message.photo[-1].file_id
-        name = "photo"
-        kind = "photo"
-    else:
-        return
-    dm.save_media_asset(file_id, kind, name, message.caption or "")
-    context.user_data['awaiting_document'] = False
-    await message.reply_text(f"✅ Saved {name}. Add a descriptive caption next time to help me match it to user requests.")
-
-# ========== BROADCAST HANDLER ==========
-async def handle_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle broadcast from admin"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    if not context.user_data.get('awaiting_broadcast'):
-        return
-    
-    broadcast_message = update.message.text
-    sent = 0
-    failed = 0
-    for user_id in list(dm.data.get("users", {})):
-        try:
-            await context.bot.send_message(chat_id=int(user_id), text=broadcast_message)
-            sent += 1
-        except Exception as e:
-            failed += 1
-            print(f"⚠️ Broadcast failed for {user_id}: {e}", flush=True)
-    dm.data.setdefault("stats", {}).setdefault("total_broadcasts", 0)
-    dm.data["stats"]["total_broadcasts"] += 1
-    dm.save()
-    await update.message.reply_text(f"✅ Broadcast sent to {sent} users. Failed: {failed}.")
-    context.user_data['awaiting_broadcast'] = False
-    raise ApplicationHandlerStop
-
-
 # ========== GROUP OWNERSHIP (ADMIN -> OPERATOR) ==========
 def _group_id_from_command(update, args: List[str], needs_explicit: bool) -> Optional[int]:
     chat = update.effective_chat
@@ -3335,18 +3077,23 @@ async def owners_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def web_token_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Dashboard token: ONLY the env ADMIN_ID. Group owners get nothing."""
+    if update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text("❌ Sirf master admin (ADMIN_ID) dashboard token pa sakta hai.")
+        return
     chat = update.effective_chat
     if chat and chat.type in ("group", "supergroup"):
         await update.effective_message.reply_text("🔐 Token private chat me bhejne ke liye mujhe DM karein: /webtoken")
         return
     token = dm.issue_web_token(update.effective_user.id)
     if not token:
-        await update.effective_message.reply_text("❌ Sirf Master Owner ya accepted Group Owner dashboard token pa sakte hain.")
+        await update.effective_message.reply_text("❌ Token issue nahi ho paya.")
         return
     await update.effective_message.reply_text(
-        "🔐 <b>Dashboard token</b> (30 din valid):\n"
+        "🔐 <b>Dashboard token</b> (30 din valid, sirf aapke liye):\n"
         f"<code>{html.escape(token)}</code>\n\n"
-        "Group Management page par 'Token' field me paste karein. Kisi ke saath share na karein.",
+        "Dashboard kholne ke liye is token ko Authorization header ya ?token= me dein. "
+        "Bina token ke panel sirf isi machine (localhost) se khulta hai.",
         parse_mode="HTML",
     )
 
@@ -3602,7 +3349,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /search <code>query</code> - Free web search (DuckDuckGo, no API key)\n"
         "• Just ask naturally: 'latest news?', 'current price of gold', 'search the web for X', or paste a URL to summarize it.\n\n"
         "<b>Admin Commands:</b>\n"
-        "• /panel - Open admin panel\n"
+        "• Dashboard (browser) - Admin controls, broadcasts, settings\n"
         "• /learn <code>instruction</code> - Add / view / update / forget lessons (admin only, asks confirmation)\n"
         "• /learn what have you learned? - View saved lessons and link rules\n"
         "• /learn forget last lesson / forget all - Remove last or all lessons\n"
@@ -4871,7 +4618,7 @@ def _render_web_summary(title: str, url: str, summary: str) -> str:
 
 
 async def _run_web_search(query: str, user_id: int, summarize: bool = False, url: str = "") -> str:
-    """Single entry point shared by /search, the agent tool and the admin panel."""
+    """Single entry point shared by /search and the agent tool."""
     limited = _check_search_rate(int(user_id or 0))
     if limited:
         return limited
@@ -6083,7 +5830,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if update.effective_user.id == ADMIN_ID:
         await update.message.reply_text(
-            f"🎉 Welcome Admin! Ishani is ready to serve.\n\nUse /panel to access admin controls."
+            "🎉 Welcome Admin! Ishani is ready to serve.\n\n"
+            "Admin controls dashboard par hain — /users, /groups, /help se saare commands dekh sakte hain."
         )
     else:
         await update.message.reply_text(
@@ -7150,22 +6898,45 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             "source": "local",
         }
 
+    def _is_local_request(self) -> bool:
+        """True only for loopback clients (this machine's own browser/proxy)."""
+        try:
+            addr = str(self.client_address[0] if self.client_address else "")
+        except Exception:
+            return False
+        return addr in ("127.0.0.1", "::1", "localhost") or addr.startswith("127.")
+
     def _auth(self) -> Optional[Dict[str, Any]]:
-        """Dashboard opens without a token. An explicit token still scopes owners."""
+        """Panel access: ONLY the env ADMIN_ID (master). Nobody else, ever.
+
+        - No token: master session ONLY from loopback (local browser today).
+          A remote request without a token is denied — the dashboard's
+          open-by-default master hole is closed.
+        - WEB_TOKEN (env): master session (operator's own static key).
+        - /webtoken tokens: accepted ONLY when issued to ADMIN_ID itself;
+          legacy GROUP-owner tokens are ignored (panel is master-only now).
+        """
         header = self.headers.get("Authorization", "")
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
         if not token:
             query = parse_qs(urlparse(self.path).query)
             token = (query.get("token") or [""])[0]
         if not token:
-            return self._master_session()
+            return self._master_session() if self._is_local_request() else None
         if WEB_TOKEN and hmac.compare_digest(token, WEB_TOKEN):
             return self._master_session()
         session = dm.get_web_token(token)
         if not session:
             return None
+        try:
+            token_user = int(session.get("user_id") or 0)
+        except (TypeError, ValueError):
+            return None
+        if token_user != ADMIN_ID:
+            return None  # owner-scoped tokens: panel is master-only now
         session = dict(session)
-        session["group_ids"] = dm.visible_group_ids(session.get("user_id"))
+        session["role"] = "master"
+        session["group_ids"] = dm.visible_group_ids(ADMIN_ID)
         session["source"] = "bot"
         return session
 
@@ -8906,7 +8677,6 @@ async def configure_command_menu(app):
         BotCommand("pdf", "Get the uploaded document"),
         BotCommand("document", "Get the uploaded document"),
         BotCommand("details", "Get the uploaded document"),
-        BotCommand("panel", "Open admin controls"),
         BotCommand("learn", "Teach Ishani (admin only)"),
         BotCommand("search", "Free web search (DuckDuckGo)"),
         BotCommand("assign", "Invite a Group Owner (master only)"),
@@ -9037,7 +8807,6 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("stop", stop_bot))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("search", search_command))
-    app.add_handler(CommandHandler("panel", admin_panel_command))
     app.add_handler(CommandHandler("pdf", handle_pdf_request))
     app.add_handler(CommandHandler("document", handle_pdf_request))
     app.add_handler(CommandHandler("details", handle_pdf_request))
@@ -9059,20 +8828,19 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("groups", all_groups_command))
     
     # ===== CALLBACK HANDLERS =====
-    app.add_handler(CallbackQueryHandler(admin_callback, pattern="^admin_"))
+    # Inline admin panel removed: dashboard covers mute/broadcast/stats now.
     app.add_handler(CallbackQueryHandler(tool_callback, pattern="^tool_"))
     
     # ===== MESSAGE HANDLERS =====
-    # Panel search runs before the learning/broadcast/AI handlers.
-    app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_panel_search), group=-3)
+    # Panel search removed with the inline panel; /search command covers it.
     # Run moderation first, then still allow the chat handler unless a message was removed.
     app.add_handler(MessageHandler(
         filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL,
         moderate_group,
     ), group=-1)
-    app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, handle_document_upload))
+    # Panel-driven capture handlers (document/broadcast upload) removed with
+    # the panel; dashboard media/broadcast flows cover them now.
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_admin_learning), group=-2)
-    app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_broadcast), group=-1)
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_ai_chat))
     
     # ===== MEMBER HANDLERS =====
