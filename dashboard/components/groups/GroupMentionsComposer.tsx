@@ -116,7 +116,7 @@ export function GroupMentionsComposer({ groups }: { groups: Group[] }) {
   const syncMembers = async () => {
     setError("");
     setSyncResult(null);
-    setNotice("");
+    setNotice("Sync chal raha hai — Telegram se saare members fetch ho rahe hain (bade groups me 1–2 minute lag sakta hai). Tab band na karein…");
     setSyncBusy(true);
     const response = await api.syncMembers(groupId);
     setSyncBusy(false);

@@ -5,18 +5,22 @@ import type { ApiResult } from "@/types";
 interface RequestOptions {
   method?: "GET" | "POST";
   body?: Record<string, unknown>;
+  timeoutMs?: number;
 }
 
 export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<ApiResult<T>> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 60000);
   try {
     const response = await fetch(`/api${path}`, {
       method: options.method || "GET",
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       cache: "no-store",
+      signal: controller.signal,
     });
     const text = await response.text();
     let payload: unknown = null;
@@ -41,8 +45,13 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     }
     return { data: payload as T, error: null, status: response.status };
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Network error";
+    const aborted = error instanceof DOMException && error.name === "AbortError";
+    const message = aborted
+      ? `Request timed out — server busy ho sakta hai. Dobara try karein.`
+      : error instanceof Error ? error.message : "Network error";
     return { data: null, error: `Cannot reach the bot server. ${message}`, status: 0 };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -114,9 +123,9 @@ export const api = {
   groupMentionBroadcast: (body: { group_id: number; message: string; button_text: string; button_url: string }) =>
     apiFetch<{ ok: boolean; group_id?: number; known_members?: number; mentioned?: number; batches?: Array<{ ok: boolean; mentions: number; error?: string }>; message?: string }>("/group/mention-broadcast", { method: "POST", body }),
   tagAll: (groupId: string | number, body: { text: string; button_label?: string }) =>
-    apiFetch<{ ok: boolean; group_id?: number; known_members?: number; tagged?: number; mentioned?: number; messages?: number; batches?: Array<{ ok: boolean; mentions?: number; chars?: number; error?: string }>; message?: string }>(`/groups/${groupId}/tag-all`, { method: "POST", body }),
+    apiFetch<{ ok: boolean; group_id?: number; known_members?: number; tagged?: number; mentioned?: number; messages?: number; batches?: Array<{ ok: boolean; mentions?: number; chars?: number; error?: string }>; message?: string }>(`/groups/${groupId}/tag-all`, { method: "POST", body, timeoutMs: 240000 }),
   syncMembers: (groupId: string | number) =>
-    apiFetch<{ ok: boolean; synced?: number; added?: number; known?: number; message?: string }>(`/groups/${groupId}/sync-members`, { method: "POST", body: {} }),
+    apiFetch<{ ok: boolean; synced?: number; added?: number; known?: number; message?: string }>(`/groups/${groupId}/sync-members`, { method: "POST", body: {}, timeoutMs: 300000 }),
   saveMtprotoConfig: (body: { api_id: string; api_hash?: string }) =>
     apiFetch<{ ok: boolean; mtproto_api_id?: string; mtproto_has_hash?: boolean; message?: string }>("/mtproto/config", { method: "POST", body }),
   groupSettings: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; message?: string }>("/group/settings", { method: "POST", body }),

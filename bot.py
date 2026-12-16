@@ -6590,7 +6590,7 @@ async def _broadcast_users_async(actor_id: int,
     return results
 
 
-def _run_bot_coro(coro):
+def _run_bot_coro(coro, timeout: float = 45):
     """Bridge the HTTP thread to the bot's asyncio loop."""
     if not BOT_APP or not BOT_LOOP:
         coro.close()
@@ -6598,7 +6598,7 @@ def _run_bot_coro(coro):
     future = None
     try:
         future = asyncio.run_coroutine_threadsafe(coro, BOT_LOOP)
-        return future.result(timeout=45)
+        return future.result(timeout=timeout)
     except Exception as e:
         print(f"⚠️ Bot operation failed: {e}", flush=True)
         if future is not None and not future.done():
@@ -6682,7 +6682,10 @@ def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
     if BOT_APP:
         bot_id = getattr(BOT_APP.bot, "id", None)
     try:
-        participants = _run_bot_coro(_mtproto_participants(api_id, api_hash, TELEGRAM_TOKEN, int(group_id)))
+        # MTProto fetch of a large group takes longer than the 45s bridge:
+        # give sync a 240s budget (frontend allows 300s for this call).
+        participants = _run_bot_coro(
+            _mtproto_participants(api_id, api_hash, TELEGRAM_TOKEN, int(group_id)), timeout=240)
     except FloodWaitError as e:
         return {"ok": False, "code": 429, "message": f"Telegram flood wait — {int(getattr(e, 'seconds', 0) or 0)}s baad dobara try karein."}
     except ChatAdminRequiredError:
@@ -6731,10 +6734,32 @@ def _sync_group_members(actor_id: int, group_id: int) -> Dict[str, Any]:
         dm.audit("group_members_synced", actor_id, str(group_id),
                  f"fetched={len(humans)} added={added} known={len(record['member_ids'])}")
     # Identities into the users directory (display only; never grants roles).
-    for person in humans:
-        full_name = " ".join(part for part in (person.get("first_name") or "", person.get("last_name") or "") if part).strip()
-        if full_name or person.get("username"):
-            dm.set_user_identity(person["id"], full_name, str(person.get("username") or ""))
+    # Batched under ONE lock + ONE save: calling set_user_identity per member
+    # saved the whole state 586x and blew the 45s bridge timeout (UI hang).
+    with dm._lock:
+        users = dm.data.setdefault("users", {})
+        for person in humans:
+            uid = int(person["id"])
+            full_name = " ".join(
+                part for part in (person.get("first_name") or "", person.get("last_name") or "") if part
+            ).strip()[:100]
+            uname = str(person.get("username") or "").strip().lstrip("@")[:64]
+            profile = users.get(str(uid)) if isinstance(users, dict) else None
+            if not isinstance(profile, dict):
+                profile = {
+                    "user_id": uid,
+                    "first_name": full_name or "User",
+                    "message_count": 0,
+                    "last_seen": None,
+                    "full_memory": False,
+                    "full_memory_since": None,
+                    "full_memory_by": None,
+                }
+                users[str(uid)] = profile
+            if full_name and profile.get("first_name") != full_name:
+                profile["first_name"] = full_name
+            if uname and profile.get("username") != uname:
+                profile["username"] = uname
     dm.save()
     return {"ok": True, "synced": len(humans), "added": added,
             "known": len((dm.get_group(group_id) or {}).get("member_ids") or [])}
