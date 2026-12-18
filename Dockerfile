@@ -43,7 +43,7 @@ COPY persona.json ./
 # from git, so they must come from this build, not from the checkout).
 COPY --from=dashboard-build /build/dashboard/.next/standalone ./dashboard/.next/standalone
 COPY --from=dashboard-build /build/dashboard/.next/static ./dashboard/.next/static
-COPY --from=dashboard-build /build/dashboard/public ./dashboard/public
+# NOTE: dashboard/public does not exist in this repo — do not COPY it.
 
 # Railway/Render inject PORT; bot.py reads PORT/WEB_PORT (default 8080).
 # The dashboard runs internally on DASHBOARD_PORT and is proxied by bot.py.
