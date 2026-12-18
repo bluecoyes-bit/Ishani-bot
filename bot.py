@@ -5981,9 +5981,31 @@ def _start_dashboard() -> None:
         flush=True,
     )
     try:
-        # Render's build command already installs deps and builds .next. Reusing
-        # them matters: running `next build` next to the Python bot on a 512 MB
-        # instance gets OOM-killed during TypeScript checking.
+        # Standalone build (Docker image / Railway): .next/standalone/server.js
+        # runs with NO node_modules — just the Node runtime. Prefer it whenever
+        # present; it is what the deployed image ships.
+        standalone_server = DASHBOARD_DIR / ".next" / "standalone" / "server.js"
+        env = os.environ.copy()
+        env["API_BACKEND_URL"] = f"http://127.0.0.1:{WEB_PORT}"
+        env.setdefault("NODE_ENV", "production")
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        if standalone_server.exists():
+            env["PORT"] = str(DASHBOARD_PORT)
+            env["HOSTNAME"] = "127.0.0.1"
+            DASHBOARD_PROCESS = subprocess.Popen(
+                [node, str(standalone_server)],
+                cwd=str(standalone_server.parent), env=env, creationflags=flags,
+            )
+            atexit.register(_stop_dashboard)
+            print(f"🖥 Dashboard (standalone): http://127.0.0.1:{WEB_PORT}", flush=True)
+            print(f"🔗 Bot API on the same port: http://127.0.0.1:{WEB_PORT}/api  ·  health: /health", flush=True)
+            print(f"🧩 Internal Next.js port: {DASHBOARD_PORT}", flush=True)
+            return
+        # Local dev fallback: reuse Render's build or npm-install + build.
+        # Reusing matters: running `next build` next to the Python bot on a
+        # 512 MB instance gets OOM-killed during TypeScript checking.
         build_ready = (DASHBOARD_DIR / ".next" / "BUILD_ID").exists()
         deps_ready = next_bin.exists() and (DASHBOARD_DIR / "node_modules" / "typescript").exists()
         if not deps_ready:
@@ -6004,11 +6026,6 @@ def _start_dashboard() -> None:
         if not build_ready and not (DASHBOARD_DIR / ".next" / "BUILD_ID").exists():
             print("🔨 Building dashboard (local fallback)…", flush=True)
             subprocess.run([node, str(next_bin), "build"], cwd=str(DASHBOARD_DIR), check=True, timeout=600)
-        env = os.environ.copy()
-        env["API_BACKEND_URL"] = f"http://127.0.0.1:{WEB_PORT}"
-        flags = 0
-        if os.name == "nt":
-            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
         DASHBOARD_PROCESS = subprocess.Popen(
             [node, str(next_bin), "start", "-p", str(DASHBOARD_PORT)],
             cwd=str(DASHBOARD_DIR), env=env, creationflags=flags,
@@ -6878,12 +6895,26 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
         }
 
     def _is_local_request(self) -> bool:
-        """True only for loopback clients (this machine's own browser/proxy)."""
+        """True only for loopback clients (this machine's own browser/proxy).
+
+        Behind Railway/Render, requests arrive via the edge proxy: the TCP
+        peer is loopback but the REAL client is in X-Forwarded-For. Trusting
+        loopback alone would open the panel to the whole internet, so a
+        forwarded remote address disqualifies the no-token shortcut.
+        """
         try:
-            addr = str(self.client_address[0] if self.client_address else "")
+            peer = str(self.client_address[0] if self.client_address else "")
         except Exception:
             return False
-        return addr in ("127.0.0.1", "::1", "localhost") or addr.startswith("127.")
+        loopback = peer in ("127.0.0.1", "::1", "localhost") or peer.startswith("127.")
+        if not loopback:
+            return False
+        forwarded = (self.headers.get("X-Forwarded-For") or "").strip()
+        if forwarded:
+            first = forwarded.split(",")[0].strip()
+            if first and first not in ("127.0.0.1", "::1", "localhost"):
+                return False
+        return True
 
     def _auth(self) -> Optional[Dict[str, Any]]:
         """Panel access: ONLY the env ADMIN_ID (master). Nobody else, ever.
@@ -6901,6 +6932,9 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             query = parse_qs(urlparse(self.path).query)
             token = (query.get("token") or [""])[0]
         if not token:
+            # Local dev: loopback browser gets master. Deployed (Railway):
+            # use WEB_TOKEN (env) or a /webtoken token issued to ADMIN_ID —
+            # both still accepted below. Owner tokens stay rejected.
             return self._master_session() if self._is_local_request() else None
         if WEB_TOKEN and hmac.compare_digest(token, WEB_TOKEN):
             return self._master_session()

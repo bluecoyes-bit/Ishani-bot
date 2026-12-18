@@ -133,6 +133,16 @@ export default function SettingsPage() {
       {error && <Notice onDismiss={() => setError("")}>{error}</Notice>}
       {notice && <Notice kind="success" onDismiss={() => setNotice("")}>{notice}</Notice>}
 
+      <Card title="Dashboard access (master only)" subtitle="Panel sirf env wale ADMIN_ID ke liye hai">
+        <p className="fineprint">
+          Deployed site (Railway/Render) par bina token ke API 401 deta hai — ye sahi hai.
+          Login ke liye `WEB_TOKEN` (Railway Variables me set kiya hua secret) use karein,
+          ya apne private DM me <code>/webtoken</code> chala kar master token lein.
+          API clients token ko <code>Authorization: Bearer &lt;token&gt;</code> header ya
+          <code> ?token=&lt;token&gt;</code> query me bhejte hain. Token kabhi share na karein.
+        </p>
+      </Card>
+
       <div className="grid-2">
         <Card title="AI provider &amp; model" subtitle={masterOnly ? "Master Owner only" : "Local OpenAI-compatible endpoint"}>
           {masterOnly ? (

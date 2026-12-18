@@ -6,6 +6,11 @@ const dashboardDir = path.dirname(fileURLToPath(import.meta.url));
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  // Standalone output: `next build` emits a self-contained server in
+  // .next/standalone (no node_modules needed at runtime). The Dockerfile
+  // copies that artifact into the Python image so the bot can serve the
+  // dashboard with just the Node runtime — no npm install on the host.
+  output: "standalone",
   // Explicit alias so "@/..." resolves on case-sensitive Linux hosts even if
   // the tsconfig paths mapping is not picked up by the bundler there.
   webpack: (config) => {

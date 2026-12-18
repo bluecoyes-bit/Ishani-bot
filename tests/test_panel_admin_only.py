@@ -35,6 +35,16 @@ def test_auth_lockdown():
     check("remote no-token denied", remote._auth() is None)
     check("remote is not local", remote._is_local_request() is False)
 
+    # Railway/Render: TCP peer is loopback (edge proxy) but X-Forwarded-For
+    # carries the real remote client — must NOT get the no-token shortcut.
+    proxied = FakeHandler("127.0.0.1")
+    proxied.headers = {"X-Forwarded-For": "203.0.113.9"}
+    check("proxied remote denied without token", proxied._auth() is None)
+    check("proxied remote not local", proxied._is_local_request() is False)
+    proxied_local = FakeHandler("127.0.0.1")
+    proxied_local.headers = {"X-Forwarded-For": "127.0.0.1"}
+    check("proxied loopback still local", proxied_local._is_local_request() is True)
+
     # Owner token (issued to a group owner) must be rejected now.
     bot.dm.data.setdefault("owners", {})["424242"] = {"role": "group", "status": "active"}
     owner_token = bot.dm.issue_web_token(424242)

@@ -90,7 +90,7 @@ def test_sync_merges_and_hash_never_leaks():
                     {"id": 333, "first_name": "Botty", "last_name": "", "username": "somebot"},
                 ]
 
-            def fake_run(coro):
+            def fake_run(coro, timeout=45):
                 return asyncio.run(coro)
 
             bot._mtproto_participants = fake_participants
@@ -138,7 +138,7 @@ def test_tagall_button_url_and_send():
                 sent.append((chat_id, text, reply_markup))
                 return SimpleNamespace(message_id=len(sent))
 
-        def fake_run(coro):
+        def fake_run(coro, timeout=45):
             return asyncio.run(coro)
 
         original_run = bot._run_bot_coro
