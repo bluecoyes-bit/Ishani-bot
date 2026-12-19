@@ -41,7 +41,11 @@ COPY persona.json ./
 
 # Dashboard standalone build + static assets (repo .gitignore excludes them
 # from git, so they must come from this build, not from the checkout).
-COPY --from=dashboard-build /build/dashboard/.next/standalone ./dashboard/.next/standalone
+# LAYOUT MATTERS: Next standalone serves /_next/static from <cwd>/.next/static,
+# so the standalone server must sit at the dashboard ROOT with .next/static
+# next to it. (Previous layout put standalone in .next/standalone/ while
+# static stayed in .next/static/ -> CSS/JS 404 on Render.)
+COPY --from=dashboard-build /build/dashboard/.next/standalone ./dashboard/
 COPY --from=dashboard-build /build/dashboard/.next/static ./dashboard/.next/static
 # NOTE: dashboard/public does not exist in this repo — do not COPY it.
 

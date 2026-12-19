@@ -5981,10 +5981,15 @@ def _start_dashboard() -> None:
         flush=True,
     )
     try:
-        # Standalone build (Docker image / Railway): .next/standalone/server.js
-        # runs with NO node_modules — just the Node runtime. Prefer it whenever
+        # Standalone build (Docker image / Railway / Render): server.js runs
+        # with NO node_modules — just the Node runtime. Prefer it whenever
         # present; it is what the deployed image ships.
-        standalone_server = DASHBOARD_DIR / ".next" / "standalone" / "server.js"
+        # Layout: server.js at dashboard root, static at dashboard/.next/static
+        # (next start/standalone serves /_next/static relative to cwd).
+        standalone_server = DASHBOARD_DIR / "server.js"
+        legacy_standalone = DASHBOARD_DIR / ".next" / "standalone" / "server.js"
+        if not standalone_server.exists() and legacy_standalone.exists():
+            standalone_server = legacy_standalone
         env = os.environ.copy()
         env["API_BACKEND_URL"] = f"http://127.0.0.1:{WEB_PORT}"
         env.setdefault("NODE_ENV", "production")
@@ -5994,6 +5999,8 @@ def _start_dashboard() -> None:
         if standalone_server.exists():
             env["PORT"] = str(DASHBOARD_PORT)
             env["HOSTNAME"] = "127.0.0.1"
+            # cwd = the folder holding server.js AND .next/static side by side.
+            # Root layout: dashboard/ itself. Legacy nested layout: standalone/.
             DASHBOARD_PROCESS = subprocess.Popen(
                 [node, str(standalone_server)],
                 cwd=str(standalone_server.parent), env=env, creationflags=flags,
