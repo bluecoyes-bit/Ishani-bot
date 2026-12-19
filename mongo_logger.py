@@ -126,6 +126,9 @@ def _get_collection():
                 serverSelectionTimeoutMS=10000,
                 connectTimeoutMS=10000,
                 socketTimeoutMS=15000,
+                compressors="zlib",
+                w=1,
+                maxPoolSize=10,
             )
         if _collection is None:
             db = _client[os.environ.get(_DB_ENV, DEFAULT_DB).strip() or DEFAULT_DB]
@@ -143,15 +146,42 @@ def insert_now(document: Dict[str, Any]) -> Optional[str]:
     return str(result.inserted_id)
 
 
+def _insert_batch(documents: List[Dict[str, Any]]) -> None:
+    """One round-trip for a whole batch (was: one insert per chat turn)."""
+    if not documents:
+        return
+    collection = _get_collection()
+    if collection is None:
+        return
+    try:
+        collection.insert_many(documents, ordered=False)
+    except Exception as exc:
+        print(f"⚠️ Mongo chat log batch failed ({len(documents)} docs): {exc}", flush=True)
+
+
 def _worker() -> None:
+    """Drain the queue in batches: collect up to 50 docs (or 0.5s), insert once."""
+    import time as _t
     while True:
-        document = _queue.get()
+        first = _queue.get()
+        batch = [first]
+        deadline = _t.monotonic() + 0.5
+        while len(batch) < 50:
+            remaining = deadline - _t.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                batch.append(_queue.get(timeout=remaining))
+            except Exception:
+                break
         try:
-            insert_now(document)
-        except Exception as exc:
-            print(f"⚠️ Mongo chat log failed: {exc}", flush=True)
+            _insert_batch(batch)
         finally:
-            _queue.task_done()
+            for _ in batch:
+                try:
+                    _queue.task_done()
+                except Exception:
+                    pass
 
 
 def start_worker() -> bool:

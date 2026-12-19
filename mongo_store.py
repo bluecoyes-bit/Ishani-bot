@@ -15,6 +15,7 @@ import copy
 import json
 import os
 import threading
+import time as _time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -35,6 +36,20 @@ CHAT_KEY_PREFIX = "chat:"
 _lock = threading.RLock()
 _client = None
 _collection = None
+
+# --- Write coalescing (network saver) -------------------------------------
+# save_state() used to push the ENTIRE payload to Mongo on EVERY call, and
+# chat code calls it dozens of times a minute (every message saves state):
+# same document uploaded over and over. Now save_state() only records the
+# latest payload per key in memory; ONE background thread upserts dirty
+# keys, at most once per _FLUSH_INTERVAL_S. Rapid bursts collapse into a
+# single network write. flush_state() forces an immediate write (tests,
+# shutdown, dashboard-critical saves).
+_FLUSH_INTERVAL_S = 1.0
+_MAX_PAYLOAD_CHARS = 8_000_000  # skip absurd payloads instead of uploading them
+_pending: Dict[str, Any] = {}
+_saver_started = False
+_saver_stop = threading.Event()
 
 
 def enabled() -> bool:
@@ -83,28 +98,18 @@ def _get_collection():
             serverSelectionTimeoutMS=10000,
             connectTimeoutMS=10000,
             socketTimeoutMS=15000,
+            # Bandwidth: compress wire traffic (zlib), keep write ack on so
+            # failures surface instead of silently discarding state.
+            compressors="zlib",
+            w=1,
+            maxPoolSize=10,
         )
         _collection = _client[database_name()][state_collection_name()]
         return _collection
 
 
-def load_state(key: str) -> Optional[Any]:
-    """Read one state document. Missing/disabled/failed reads return None."""
-    collection = _get_collection()
-    if collection is None:
-        return None
-    try:
-        document = collection.find_one({"_id": key})
-        if not isinstance(document, dict) or "payload" not in document:
-            return None
-        return document["payload"]
-    except Exception as exc:
-        print(f"⚠️ Mongo state load failed [{key}]: {exc}", flush=True)
-        return None
-
-
-def save_state(key: str, payload: Any) -> bool:
-    """Upsert one state document. Never throws into chat code."""
+def _upsert_now(key: str, payload: Any) -> bool:
+    """One immediate upsert. Returns False on error; never throws."""
     collection = _get_collection()
     if collection is None:
         return False
@@ -123,6 +128,91 @@ def save_state(key: str, payload: Any) -> bool:
     except Exception as exc:
         print(f"⚠️ Mongo state save failed [{key}]: {exc}", flush=True)
         return False
+
+
+def _saver_loop() -> None:
+    """Background flusher: at most one upsert per dirty key per interval."""
+    while not _saver_stop.is_set():
+        _time.sleep(_FLUSH_INTERVAL_S)
+        with _lock:
+            batch = dict(_pending)
+            _pending.clear()
+        for key, payload in batch.items():
+            if not _upsert_now(key, payload):
+                # Re-queue so the next tick retries (fail-open, no loss).
+                with _lock:
+                    _pending.setdefault(key, payload)
+
+
+def start_saver() -> bool:
+    """Start the single coalescing writer. Idempotent."""
+    global _saver_started
+    if _saver_started or not enabled():
+        return False
+    with _lock:
+        if _saver_started:
+            return False
+        _saver_started = True
+    threading.Thread(target=_saver_loop, name="ishani-mongo-saver", daemon=True).start()
+    return True
+
+
+def flush_state() -> int:
+    """Force-write all pending keys now. Returns number of documents written."""
+    with _lock:
+        batch = dict(_pending)
+        _pending.clear()
+    written = 0
+    for key, payload in batch.items():
+        if _upsert_now(key, payload):
+            written += 1
+        else:
+            with _lock:
+                _pending.setdefault(key, payload)
+    return written
+
+
+def pending_count() -> int:
+    with _lock:
+        return len(_pending)
+
+
+def load_state(key: str) -> Optional[Any]:
+    """Read one state document. Missing/disabled/failed reads return None."""
+    collection = _get_collection()
+    if collection is None:
+        return None
+    try:
+        document = collection.find_one({"_id": key})
+        if not isinstance(document, dict) or "payload" not in document:
+            return None
+        return document["payload"]
+    except Exception as exc:
+        print(f"⚠️ Mongo state load failed [{key}]: {exc}", flush=True)
+        return None
+
+
+def save_state(key: str, payload: Any) -> bool:
+    """Queue one state document for the coalescing saver. Never throws.
+
+    Zero network on the hot path: the latest payload per key is kept in
+    memory and upserted by the single saver thread (see _saver_loop).
+    Returns True when queued (or when Mongo is disabled — callers treat
+    state as locally mirrored, same fail-open contract as before).
+    """
+    if not enabled():
+        return False
+    try:
+        text_len = len(json.dumps(payload, ensure_ascii=False, default=str))
+    except Exception:
+        return False
+    if text_len > _MAX_PAYLOAD_CHARS:
+        print(f"⚠️ Mongo state save skipped [{key}]: payload {text_len} chars > cap", flush=True)
+        return False
+    with _lock:
+        _pending[key] = copy.deepcopy(payload)
+    start_saver()
+    return True
 
 
 def state_keys() -> List[str]:

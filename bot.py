@@ -2390,9 +2390,22 @@ def _merge_missing_persona_keys(remote: Dict[str, Any], local: Dict[str, Any]) -
     return changed
 
 
+_PERSONA_CACHE: Dict[str, Any] = {"data": None, "at": 0.0}
+_PERSONA_TTL_S = 30.0
+
+
 def load_persona() -> Dict[str, Any]:
-    """Load Mongo-primary persona; a bad edit falls back to its saved block."""
+    """Load Mongo-primary persona; a bad edit falls back to its saved block.
+
+    Cached for _PERSONA_TTL_S: this runs on EVERY chat turn, and the old
+    code did a Mongo round-trip per message. Dashboard edits still land
+    within the TTL (30s). Local persona.json fallback is used only when
+    Mongo is unreachable/empty.
+    """
     global _PERSONA_MIGRATED
+    cached = _PERSONA_CACHE.get("data")
+    if isinstance(cached, dict) and (_time.monotonic() - float(_PERSONA_CACHE.get("at") or 0)) < _PERSONA_TTL_S:
+        return copy.deepcopy(cached)
     data: Optional[Dict[str, Any]] = None
     if mongo_store.enabled():
         remote = mongo_store.load_state(mongo_store.PERSONA_JSON_KEY)
@@ -2423,9 +2436,14 @@ def load_persona() -> Dict[str, Any]:
     if not isinstance(data.get("master_prompt"), str) or not data["master_prompt"].strip():
         fallback = data.get("fallback")
         if isinstance(fallback, dict) and isinstance(fallback.get("master_prompt"), str):
-            return dict(fallback)
-        return dict(MINIMAL_PERSONA)
-    return data
+            result = dict(fallback)
+        else:
+            result = dict(MINIMAL_PERSONA)
+    else:
+        result = data
+    _PERSONA_CACHE["data"] = copy.deepcopy(result)
+    _PERSONA_CACHE["at"] = _time.monotonic()
+    return result
 
 
 def load_prewritten_messages(persona: Optional[Dict[str, Any]] = None) -> tuple:
@@ -8849,6 +8867,13 @@ async def post_init(app):
     """Run startup hooks; python-telegram-bot accepts one post_init callback."""
     await capture_bot_app(app)
     await configure_command_menu(app)
+    # Coalescing saver: one background writer for all state keys (bandwidth).
+    try:
+        if mongo_store.start_saver():
+            atexit.register(lambda: mongo_store.flush_state())
+            print("💾 Mongo saver started (coalesced writes, 1s flush)", flush=True)
+    except Exception as e:
+        print(f"⚠️ Mongo saver start failed (bot continues): {e}", flush=True)
     mongo_store.seed_all(Path("."))
     backfilled = dm.backfill_started_users()
     if backfilled:
