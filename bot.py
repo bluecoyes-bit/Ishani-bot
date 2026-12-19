@@ -6400,9 +6400,11 @@ async def _broadcast_users_async(actor_id: int,
 
 
 def _broadcast_timeout(target_count: int) -> float:
-    """Bridge budget for a broadcast: ~0.6s/target (send + pacing + mirror),
-    min 45s, max 600s. A fixed 45s killed 94-user sends mid-flight."""
-    return max(45.0, min(600.0, 30.0 + 0.6 * max(0, int(target_count or 0))))
+    """Bridge budget for a broadcast: ~1.2s/target (send ~0.5s + pacing +
+    batched mirror), min 60s, max 900s. A fixed 45s killed 94-user sends;
+    0.6s/target still timed out the HTTP reply (sends themselves finished
+    and were recorded — 86/94 in the live test — but the UI saw a 503)."""
+    return max(60.0, min(900.0, 60.0 + 1.2 * max(0, int(target_count or 0))))
 
 
 def _run_bot_coro(coro, timeout: float = 45):

@@ -40,9 +40,9 @@ class FakeBot:
 
 
 def test_broadcast_timeout_scales():
-    check("small broadcast min 45s", bot._broadcast_timeout(0) == 45.0)
-    check("94 users gets ~86s", bot._broadcast_timeout(94) > 80, bot._broadcast_timeout(94))
-    check("huge capped 600s", bot._broadcast_timeout(100000) == 600.0)
+    check("small broadcast min 60s", bot._broadcast_timeout(0) == 60.0)
+    check("94 users gets >170s", bot._broadcast_timeout(94) > 170, bot._broadcast_timeout(94))
+    check("huge capped 900s", bot._broadcast_timeout(100000) == 900.0)
 
 
 def test_user_broadcast_batched_mirror():
