@@ -409,10 +409,15 @@ export default function UsersPage() {
                   Templates support {"{first_name}"}, {"{name}"} and {"{id}"}.
                 </p>
               </div>
-              {broadcastResult && (
-                <Badge tone="ok">
-                  {broadcastResult.sent} sent · {broadcastResult.failed} failed
-                </Badge>
+              {(broadcastResult || users?.broadcast_stats) && (
+                <div className="row">
+                  <Badge tone="ok">
+                    ✓ {broadcastResult ? (broadcastResult.sent ?? 0) : (users?.broadcast_stats?.sent ?? 0)} sent
+                  </Badge>
+                  <Badge tone={(broadcastResult ? (broadcastResult.failed ?? 0) : (users?.broadcast_stats?.failed ?? 0)) > 0 ? "bad" : "neutral"}>
+                    ✕ {broadcastResult ? (broadcastResult.failed ?? 0) : (users?.broadcast_stats?.failed ?? 0)} failed
+                  </Badge>
+                </div>
               )}
             </div>
 
@@ -495,10 +500,55 @@ export default function UsersPage() {
               </div>
             </div>
 
+            <div className="stats" style={{ marginTop: 16 }}>
+              <StatCard
+                icon="checkCircle"
+                label="Broadcast success"
+                value={broadcastResult ? (broadcastResult.sent ?? 0) : (users?.broadcast_stats?.sent ?? 0)}
+                foot={broadcastResult ? "last send" : "all recorded sends"}
+              />
+              <StatCard
+                icon="shield"
+                label="Broadcast failed"
+                value={broadcastResult ? (broadcastResult.failed ?? 0) : (users?.broadcast_stats?.failed ?? 0)}
+                foot={broadcastResult ? "last send" : "all recorded sends"}
+              />
+              <StatCard
+                icon="broadcast"
+                label="Total attempted"
+                value={broadcastResult
+                  ? ((broadcastResult.sent ?? 0) + (broadcastResult.failed ?? 0))
+                  : (users?.broadcast_stats?.total ?? 0)}
+                foot="real Telegram responses"
+              />
+            </div>
+
             {broadcastResult?.results && broadcastResult.results.some((item) => !item.ok) && (
               <div className="fineprint">
                 Failures: {broadcastResult.results.filter((item) => !item.ok).slice(0, 10)
                   .map((item) => `${item.user_id}: ${item.error || "failed"}`).join(" · ")}
+              </div>
+            )}
+
+            {(users?.broadcast_stats?.recent || []).length > 0 && (
+              <div className="stack" style={{ marginTop: 14 }}>
+                <h3>Recent user broadcasts</h3>
+                <div className="activity-list">
+                  {users!.broadcast_stats!.recent.map((entry, index) => (
+                    <div className="activity-item" key={`${entry.at}-${index}`}>
+                      <div>
+                        <strong className="cell-strong">{entry.scope}</strong>
+                        <div className="cell-sub">
+                          ✓ Sent {entry.sent} · ✕ Failed {entry.failed}
+                          {entry.failures.length > 0 && (
+                            <> — {entry.failures.map((f) => `${f.user_id}: ${f.error || "failed"}`).join(" · ")}</>
+                          )}
+                        </div>
+                      </div>
+                      <span className="timestamp">{formatDate(entry.at)}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </>

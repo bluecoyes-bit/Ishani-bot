@@ -165,7 +165,34 @@ def test_refresh_sets_bot_is_admin():
         bot.BOT_APP, bot.dm.data, bot.dm.save = original_app, original_data, stub_save
 
 
+def test_broadcast_stats_aggregation():
+    with tempfile.TemporaryDirectory() as td:
+        dm = make_dm(Path(td))
+        original = bot.dm
+        bot.dm = dm
+        try:
+            dm.record_broadcast(1, "web:users", [
+                {"user_id": 10, "ok": True}, {"user_id": 11, "ok": True},
+                {"user_id": 12, "ok": False, "error": "blocked"},
+            ])
+            dm.record_broadcast(1, "web:groups", [
+                {"group_id": -1, "ok": True}, {"group_id": -2, "ok": False, "error": "chat not found"},
+            ])
+            log = dm.data.get("broadcast_log") or []
+            check("two broadcasts logged", len(log) == 2, log)
+            sent = sum(int(e.get("sent") or 0) for e in log)
+            failed = sum(int(e.get("failed") or 0) for e in log)
+            check("totals counted", (sent, failed) == (3, 2), (sent, failed))
+            user_entries = [e for e in log if str(e.get("scope") or "").startswith("web:users")]
+            check("user broadcast in recent", len(user_entries) == 1 and user_entries[0]["sent"] == 2)
+            fails = [r for r in user_entries[0]["results"] if not r.get("ok")]
+            check("failure detail kept", len(fails) == 1 and fails[0]["user_id"] == 12)
+        finally:
+            bot.dm = original
+
+
 def main():
+    test_broadcast_stats_aggregation()
     test_start_creates_user_and_memory()
     test_group_chat_creates_user_entry()
     test_observe_group_preserves_owner()

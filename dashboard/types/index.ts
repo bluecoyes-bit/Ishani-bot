@@ -189,6 +189,14 @@ export interface UserEntry {
   has_memory?: boolean;
 }
 
+export interface UserBroadcastRecent {
+  at: string;
+  scope: string;
+  sent: number;
+  failed: number;
+  failures: Array<{ user_id?: number; error?: string }>;
+}
+
 export interface UsersPayload {
   ok: boolean;
   role: Role;
@@ -201,6 +209,12 @@ export interface UsersPayload {
     with_memory?: number;
     stored_turns?: number;
     started_users?: number;
+  };
+  broadcast_stats?: {
+    total: number;
+    sent: number;
+    failed: number;
+    recent: UserBroadcastRecent[];
   };
   message?: string;
 }

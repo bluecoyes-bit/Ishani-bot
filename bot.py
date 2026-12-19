@@ -7316,6 +7316,36 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             for user in users:
                 user["logged_turns"] = int(turn_counts.get(int(user["user_id"]), 0))
                 user["has_memory"] = int(user["user_id"]) in memory or bool(user.get("chat_file"))
+            # Broadcast delivery history (real per-target results from
+            # record_broadcast): totals + recent user-broadcasts for the UI.
+            blog = dm.data.get("broadcast_log") if isinstance(dm.data.get("broadcast_log"), list) else []
+            b_total = b_sent = b_failed = 0
+            recent_user_broadcasts = []
+            for entry in blog:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    e_sent = int(entry.get("sent") or 0)
+                    e_failed = int(entry.get("failed") or 0)
+                except (TypeError, ValueError):
+                    continue
+                b_sent += e_sent
+                b_failed += e_failed
+                b_total += e_sent + e_failed
+                if str(entry.get("scope") or "").startswith("web:users") and len(recent_user_broadcasts) < 10:
+                    fails = [r for r in (entry.get("results") or [])
+                             if isinstance(r, dict) and not r.get("ok")]
+                    recent_user_broadcasts.append({
+                        "at": entry.get("at") or "",
+                        "scope": entry.get("scope") or "",
+                        "sent": e_sent,
+                        "failed": e_failed,
+                        "failures": [
+                            {"user_id": r.get("user_id"),
+                             "error": str(r.get("error") or "failed")[:160]}
+                            for r in fails[:10]
+                        ],
+                    })
             return self._json(200, {
                 "ok": True,
                 "role": session["role"],
@@ -7328,6 +7358,12 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
                     "with_memory": sum(1 for item in users if item.get("has_memory")),
                     "stored_turns": sum(turn_counts.values()),
                     "started_users": sum(1 for item in users if item.get("started_bot")),
+                },
+                "broadcast_stats": {
+                    "total": b_total,
+                    "sent": b_sent,
+                    "failed": b_failed,
+                    "recent": recent_user_broadcasts,
                 },
             })
         except Exception as e:

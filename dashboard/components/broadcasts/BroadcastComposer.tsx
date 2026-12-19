@@ -150,6 +150,13 @@ export function BroadcastComposer() {
       {results && (
         <div className="stack">
           <h3>Delivery results (real Telegram responses)</h3>
+          <div className="row">
+            <Badge tone="ok">✓ {results.filter((item) => item.ok).length} delivered</Badge>
+            <Badge tone={results.some((item) => !item.ok) ? "bad" : "neutral"}>
+              ✕ {results.filter((item) => !item.ok).length} failed
+            </Badge>
+            <Badge tone="neutral">{results.length} total</Badge>
+          </div>
           {results.length === 0 ? (
             <p className="muted">No per-group results were returned.</p>
           ) : (
