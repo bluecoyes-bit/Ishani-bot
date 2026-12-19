@@ -128,7 +128,7 @@ export const api = {
   removeBroadcastTemplate: (body: { id: string }) =>
     apiFetch<import("@/types").BroadcastTemplatesPayload>("/users/templates/remove", { method: "POST", body }),
   broadcastUsers: (body: { user_ids: number[] | "all_started"; message: string; template_id?: string }) =>
-    apiFetch<import("@/types").UserBroadcastResult>("/users/broadcast", { method: "POST", body }),
+    apiFetch<import("@/types").UserBroadcastResult>("/users/broadcast", { method: "POST", body, timeoutMs: 300000 }),
   trainingExamples: (status?: string, limit?: number) => {
     const query = [];
     if (status) query.push(`status=${encodeURIComponent(status)}`);
@@ -156,9 +156,9 @@ export const api = {
   removeSchedule: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; message?: string }>("/schedule/remove", { method: "POST", body }),
   groupAction: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; verified?: boolean; action?: string; result?: string; note?: string; message?: string }>("/group/action", { method: "POST", body }),
   removeGroup: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; message?: string }>("/group/remove", { method: "POST", body }),
-  broadcast: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; sent?: number; failed?: number; results?: Array<{ group_id: number; ok: boolean; error?: string }>; message?: string }>("/broadcast", { method: "POST", body }),
+  broadcast: (body: Record<string, unknown>) => apiFetch<{ ok: boolean; sent?: number; failed?: number; results?: Array<{ group_id: number; ok: boolean; error?: string }>; message?: string }>("/broadcast", { method: "POST", body, timeoutMs: 300000 }),
   groupMentionBroadcast: (body: { group_id: number; message: string; button_text: string; button_url: string }) =>
-    apiFetch<{ ok: boolean; group_id?: number; known_members?: number; mentioned?: number; batches?: Array<{ ok: boolean; mentions: number; error?: string }>; message?: string }>("/group/mention-broadcast", { method: "POST", body }),
+    apiFetch<{ ok: boolean; group_id?: number; known_members?: number; mentioned?: number; batches?: Array<{ ok: boolean; mentions: number; error?: string }>; message?: string }>("/group/mention-broadcast", { method: "POST", body, timeoutMs: 300000 }),
   tagAll: (groupId: string | number, body: { text: string; button_label?: string }) =>
     apiFetch<{ ok: boolean; group_id?: number; known_members?: number; tagged?: number; mentioned?: number; messages?: number; batches?: Array<{ ok: boolean; mentions?: number; chars?: number; error?: string }>; message?: string }>(`/groups/${groupId}/tag-all`, { method: "POST", body, timeoutMs: 240000 }),
   syncMembers: (groupId: string | number) =>

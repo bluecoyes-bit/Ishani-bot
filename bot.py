@@ -1406,6 +1406,50 @@ class DataManager:
             self.save()
             return record
 
+    def append_chat_memory_only(self, user_id: int, first_name: str, role: str,
+                                text: str, scope: str = "private") -> Dict[str, Any]:
+        """Like append_chat but WITHOUT the per-call full-state save.
+
+        Broadcast mirroring calls this for every recipient, then saves state
+        once at the end. append_chat's save() (Mongo state + JSON mirror of
+        the WHOLE data.json) per user made a 94-user broadcast time out.
+        Chat memory (Mongo chat:<id> + local mirror) is still written per user.
+        """
+        with self._lock:
+            record = self.load_chat(user_id, first_name, scope)
+            pref = ((record.get("memory") or {}).get("preferred_name") or "").strip()
+            record["name"] = pref or record.get("name") or first_name or "User"
+            record["telegram_name"] = first_name
+            day = datetime.now().strftime("%Y-%m-%d")
+            self._scope_sections(record, scope).setdefault(day, []).append({
+                "at": datetime.now().isoformat(timespec="seconds"),
+                "role": role,
+                "text": (text or "").strip()[:1500],
+            })
+            if role == "user":
+                self._refresh_memory(record, text or "", self.is_full_memory(user_id))
+            self.save_chat(record)
+            user_key = str(user_id)
+            users = self.data.setdefault("users", {})
+            if not isinstance(users.get(user_key), dict):
+                users[user_key] = {
+                    "user_id": int(user_id),
+                    "first_name": str(record.get("name") or first_name or "User"),
+                    "message_count": 0,
+                    "last_seen": datetime.now().isoformat(timespec="seconds"),
+                    "full_memory": False,
+                    "full_memory_since": None,
+                    "full_memory_by": None,
+                }
+            users[user_key]["chat_file"] = str(self._chat_file(user_id))
+            users[user_key]["last_focus"] = (record.get("memory") or {}).get("last_focus", "")
+            if role == "user":
+                if scope == "private":
+                    users[user_key]["has_private_chat"] = True
+                elif str(scope).startswith("group:"):
+                    users[user_key]["has_group_chat"] = True
+            return record
+
     def recent_chat(self, user_id: int, first_name: str = "User", limit: int = 24,
                     scope: str = "private") -> List[Dict[str, str]]:
         """Recent thread for exactly one scope, oldest first."""
@@ -6311,8 +6355,15 @@ async def _broadcast_group_mentions_async(actor_id: int, group_id: int, message:
 
 async def _broadcast_users_async(actor_id: int,
                                  targets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Send one master-authored message to each selected user, with real outcomes."""
+    """Send one master-authored message to each selected user, with real outcomes.
+
+    Memory mirroring is batched: append_chat per user used to reload+save
+    Mongo AND the whole JSON state per recipient (~94x), blowing the bridge
+    timeout so the dashboard reported failure while sends were still going.
+    Now: send fast, mirror each chat locally, one final save at the end.
+    """
     results: List[Dict[str, Any]] = []
+    mirrored: List[Dict[str, Any]] = []
     for target in targets:
         try:
             user_id = int(target["user_id"])
@@ -6326,19 +6377,32 @@ async def _broadcast_users_async(actor_id: int,
             message_id = getattr(sent, "message_id", None)
             if message_id is not None:
                 item["message_id"] = message_id
-            dm.append_chat(
-                user_id,
-                str(target.get("first_name") or "User"),
-                "bot",
-                text,
-                scope="private",
-            )
+            mirrored.append({
+                "user_id": user_id,
+                "first_name": str(target.get("first_name") or "User"),
+                "text": text,
+            })
         except Exception as e:
             item["error"] = str(e)[:200]
         results.append(item)
         await asyncio.sleep(0.05)
+    # One batched mirror pass (append without per-user state saves), then a
+    # single state save — same data, fraction of the time.
+    for entry in mirrored:
+        try:
+            dm.append_chat_memory_only(
+                entry["user_id"], entry["first_name"], "bot", entry["text"], scope="private")
+        except Exception:
+            pass
     dm.record_broadcast(actor_id, "web:users", results)
+    dm.save()
     return results
+
+
+def _broadcast_timeout(target_count: int) -> float:
+    """Bridge budget for a broadcast: ~0.6s/target (send + pacing + mirror),
+    min 45s, max 600s. A fixed 45s killed 94-user sends mid-flight."""
+    return max(45.0, min(600.0, 30.0 + 0.6 * max(0, int(target_count or 0))))
 
 
 def _run_bot_coro(coro, timeout: float = 45):
@@ -7954,7 +8018,7 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             return 400, {"ok": False, "message": error}
         results = _run_bot_coro(_broadcast_groups_async(
             session["user_id"], target_ids, message, media
-        ))
+        ), timeout=_broadcast_timeout(len(target_ids)))
         if results is None:
             return 503, {"ok": False, "message": "Bot is not connected yet; nothing was sent."}
         sent = sum(1 for item in results if item.get("ok"))
@@ -8012,7 +8076,8 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             })
 
         results = _run_bot_coro(
-            _broadcast_users_async(int(session["user_id"]), targets)
+            _broadcast_users_async(int(session["user_id"]), targets),
+            timeout=_broadcast_timeout(len(targets)),
         )
         if results is None:
             return 503, {"ok": False, "message": "Bot is not connected yet; nothing was sent."}
