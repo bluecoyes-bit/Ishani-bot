@@ -1,8 +1,11 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 import { Icon } from "@/components/shared/Icon";
 import { Badge } from "@/components/shared/Badge";
+import { Button } from "@/components/shared/Button";
+import { getDashboardToken, setDashboardToken } from "@/lib/api";
 
 const titles: Record<string, string> = {
   "/": "Dashboard",
@@ -24,12 +27,21 @@ export function Topbar({
   onMenu,
   role,
   connected,
+  onTokenSaved,
 }: {
   onMenu: () => void;
   role: "master" | "group" | "unknown";
   connected: boolean | null;
+  onTokenSaved?: () => void;
 }) {
   const pathname = usePathname();
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const [tokenValue, setTokenValue] = useState("");
+  const [hasToken, setHasToken] = useState(false);
+
+  useEffect(() => {
+    setHasToken(Boolean(getDashboardToken()));
+  }, [role, tokenOpen]);
 
   return (
     <header className="topbar">
@@ -47,7 +59,56 @@ export function Topbar({
         <Badge tone={role === "master" ? "info" : "neutral"}>
           {role === "master" ? "Master" : role === "group" ? "Owner" : "Guest"}
         </Badge>
+        {role !== "master" && (
+          <Button
+            variant="secondary"
+            size="sm"
+            icon="shield"
+            onClick={() => { setHasToken(Boolean(getDashboardToken())); setTokenOpen((open) => !open); }}
+          >
+            {hasToken ? "Token saved" : "Admin token"}
+          </Button>
+        )}
       </div>
+      {tokenOpen && role !== "master" && (
+        <div className="topbar-token-row" style={{ display: "flex", gap: 8, alignItems: "center", width: "100%", paddingTop: 8 }}>
+          <input
+            type="password"
+            value={tokenValue}
+            onChange={(event) => setTokenValue(event.target.value)}
+            placeholder="Master token paste karein (WEB_TOKEN ya /webtoken se mila hua)"
+            autoComplete="off"
+            style={{ flex: 1 }}
+            aria-label="Master token"
+          />
+          <Button
+            size="sm"
+            icon="check"
+            onClick={() => {
+              setDashboardToken(tokenValue);
+              setHasToken(Boolean(tokenValue.trim()));
+              setTokenOpen(false);
+              onTokenSaved?.();
+            }}
+          >
+            Login
+          </Button>
+          {hasToken && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setDashboardToken("");
+                setTokenValue("");
+                setHasToken(false);
+                onTokenSaved?.();
+              }}
+            >
+              Logout
+            </Button>
+          )}
+        </div>
+      )}
     </header>
   );
 }

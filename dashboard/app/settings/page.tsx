@@ -135,11 +135,15 @@ export default function SettingsPage() {
 
       <Card title="Dashboard access (master only)" subtitle="Panel sirf env wale ADMIN_ID ke liye hai">
         <p className="fineprint">
-          Deployed site (Railway/Render) par bina token ke API 401 deta hai — ye sahi hai.
-          Login ke liye `WEB_TOKEN` (Railway Variables me set kiya hua secret) use karein,
-          ya apne private DM me <code>/webtoken</code> chala kar master token lein.
-          API clients token ko <code>Authorization: Bearer &lt;token&gt;</code> header ya
-          <code> ?token=&lt;token&gt;</code> query me bhejte hain. Token kabhi share na karein.
+          Deployed site (Railway/Render) par bina token ke API 401 deta hai — ye sahi hai,
+          isliye tumhe "Guest / Master Owner only" dikha raha hai. Tum admin ho, bas
+          browser ko token chahiye. Upar-right **Admin token** button par apna token
+          paste karke **Login** dabao — token is browser me save ho jayega aur phir
+          tum Master ban jaoge. Token kahan se milega: Render env ka `WEB_TOKEN`,
+          ya apne private DM me <code>/webtoken</code> chala kar master token lein
+          (sirf ADMIN_ID ko milta hai). Chaahein to URL me bhi de sakte ho:
+          <code> ?token=&lt;token&gt;</code> jodne se auto-login ho jata hai.
+          Token kabhi share na karein.
         </p>
       </Card>
 

@@ -10,6 +10,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [role, setRole] = useState<Role>("unknown");
   const [connected, setConnected] = useState<boolean | null>(null);
+  const [authEpoch, setAuthEpoch] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -31,14 +32,19 @@ export function AppShell({ children }: { children: ReactNode }) {
       active = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [authEpoch]);
 
   return (
     <div className="app-shell">
       <Sidebar open={menuOpen} onClose={() => setMenuOpen(false)} role={role} />
       <div className="app-main">
-        <Topbar onMenu={() => setMenuOpen(true)} role={role} connected={connected} />
-        <main className="content">{children}</main>
+        <Topbar
+          onMenu={() => setMenuOpen(true)}
+          role={role}
+          connected={connected}
+          onTokenSaved={() => setAuthEpoch((epoch) => epoch + 1)}
+        />
+        <main className="content" key={authEpoch}>{children}</main>
       </div>
     </div>
   );

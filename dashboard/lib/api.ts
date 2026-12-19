@@ -8,9 +8,46 @@ interface RequestOptions {
   timeoutMs?: number;
 }
 
+const TOKEN_KEY = "ishani_dashboard_token";
+
+// Master token handling (deployed sites are 401 without it — localhost dev
+// needs none). Sources, in order: ?token= in the URL (captured once and
+// stripped), then this browser's stored token.
+export function getDashboardToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const fromUrl = new URLSearchParams(window.location.search).get("token")?.trim();
+    if (fromUrl) {
+      window.localStorage.setItem(TOKEN_KEY, fromUrl);
+      const clean = new URL(window.location.href);
+      clean.searchParams.delete("token");
+      window.history.replaceState({}, "", clean.toString());
+      return fromUrl;
+    }
+    return window.localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setDashboardToken(token: string): void {
+  try {
+    if (token.trim()) window.localStorage.setItem(TOKEN_KEY, token.trim());
+    else window.localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // storage unavailable — token just won't persist
+  }
+}
+
+export function clearDashboardToken(): void {
+  setDashboardToken("");
+}
+
 export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<ApiResult<T>> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  const token = getDashboardToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 60000);
