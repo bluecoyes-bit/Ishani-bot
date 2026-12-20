@@ -21,12 +21,18 @@ def check(name, ok, extra=""):
 
 
 class FakeCollection:
-    def __init__(self):
+    def __init__(self, stored=None):
         self.upserts = []
         self.inserts = []
+        self.stored = stored or {}
+
+    def find_one(self, filt, projection=None):
+        doc = self.stored.get(filt["_id"])
+        return doc
 
     def update_one(self, filt, update, upsert=False):
         self.upserts.append((filt["_id"], update["$set"]["payload"]))
+        self.stored[filt["_id"]] = {"payload": update["$set"]["payload"]}
 
     def insert_many(self, docs, ordered=False):
         self.inserts.extend(docs)
@@ -101,6 +107,21 @@ def test_chat_log_batches():
         mongo_logger._get_collection = original_get
 
 
+def test_shrink_guard_blocks_empty_over_real():
+    stored_users = {str(1000 + i): {"user_id": 1000 + i, "started_bot": True} for i in range(105)}
+    fake = FakeCollection(stored={"data_json": {"payload": {"users": stored_users, "groups": {}}}})
+    original_get = mongo_store._get_collection
+    mongo_store._get_collection = lambda: fake
+    try:
+        ok = mongo_store._upsert_now("data_json", {"users": {"2": {"user_id": 2}}})
+        check("shrink refused", ok is False and len(fake.upserts) == 0)
+        check("stored untouched", len(fake.stored["data_json"]["payload"]["users"]) == 105)
+        ok2 = mongo_store._upsert_now("data_json", {"users": stored_users})
+        check("full-size write allowed", ok2 is True and len(fake.upserts) == 1)
+    finally:
+        mongo_store._get_collection = original_get
+
+
 def test_persona_cached():
     bot._PERSONA_CACHE["data"] = {"master_prompt": "cached prompt", "x": 1}
     bot._PERSONA_CACHE["at"] = bot._time.monotonic()
@@ -113,6 +134,7 @@ def main():
     test_state_saves_coalesce()
     test_saver_thread_flushes()
     test_chat_log_batches()
+    test_shrink_guard_blocks_empty_over_real()
     test_persona_cached()
     print("ALL NETWORK EFFICIENCY CHECKS PASSED")
 

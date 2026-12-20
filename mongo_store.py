@@ -50,6 +50,7 @@ _MAX_PAYLOAD_CHARS = 8_000_000  # skip absurd payloads instead of uploading them
 _pending: Dict[str, Any] = {}
 _saver_started = False
 _saver_stop = threading.Event()
+_last_guard_log = 0.0
 
 
 def enabled() -> bool:
@@ -109,11 +110,34 @@ def _get_collection():
 
 
 def _upsert_now(key: str, payload: Any) -> bool:
-    """One immediate upsert. Returns False on error; never throws."""
+    """One immediate upsert. Returns False on error; never throws.
+
+    Shrink-guard: never replace a stored document with a drastically
+    smaller payload (data_json with far fewer users than stored). This
+    blocks the stale-mirror race where a fresh-boot instance (bad Mongo
+    auth / filesystem reset) overwrites the real state with an empty one.
+    """
     collection = _get_collection()
     if collection is None:
         return False
     try:
+        if key == DATA_JSON_KEY and isinstance(payload, dict):
+            existing = collection.find_one({"_id": key}, {"payload.users": 1, "payload.groups": 1})
+            if isinstance(existing, dict):
+                ep = existing.get("payload") or {}
+                stored_users = ep.get("users") if isinstance(ep.get("users"), dict) else {}
+                new_users = payload.get("users") if isinstance(payload.get("users"), dict) else {}
+                if len(stored_users) > 20 and len(new_users) < len(stored_users) * 0.5:
+                    global _last_guard_log
+                    now = _time.monotonic()
+                    if now - _last_guard_log > 60:
+                        _last_guard_log = now
+                        print(
+                            f"🛑 Mongo shrink-guard [{key}]: refusing {len(new_users)} users "
+                            f"over stored {len(stored_users)} (stale/fresh instance?)",
+                            flush=True,
+                        )
+                    return False
         collection.update_one(
             {"_id": key},
             {

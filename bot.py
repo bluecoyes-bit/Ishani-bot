@@ -231,7 +231,11 @@ class DataManager:
                 print(f"📝 Creating new data file: {self.file_path}")
                 data = self._default_data()
                 self._save_data(data)
-            if mongo_store.enabled() and isinstance(data, dict):
+            if mongo_store.enabled() and isinstance(data, dict) and not self._loaded_from_mongo:
+                # ONLY queue a Mongo write when state came from the local
+                # mirror AND Mongo was unreachable at load (the one legitimate
+                # mirror->Mongo seed path). Never push an empty/default state
+                # over a possibly-full stored document.
                 mongo_store.save_state(mongo_store.DATA_JSON_KEY, data)
             return data
     
