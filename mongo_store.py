@@ -45,9 +45,15 @@ _collection = None
 # keys, at most once per _FLUSH_INTERVAL_S. Rapid bursts collapse into a
 # single network write. flush_state() forces an immediate write (tests,
 # shutdown, dashboard-critical saves).
-_FLUSH_INTERVAL_S = 1.0
+_FLUSH_INTERVAL_S = 5.0
+# Per-key minimum seconds between network writes. data_json is a ~750KB
+# document: at 1s flush under chat load it alone burned ~25-30MB/hour of
+# egress (the steady baseline on the Render graph). 10s caps it at ~5-6x less
+# while changes still land well within any user-visible delay.
+_KEY_MIN_INTERVAL_S: Dict[str, float] = {DATA_JSON_KEY: 10.0}
 _MAX_PAYLOAD_CHARS = 8_000_000  # skip absurd payloads instead of uploading them
 _pending: Dict[str, Any] = {}
+_last_written: Dict[str, float] = {}
 _saver_started = False
 _saver_stop = threading.Event()
 _last_guard_log = 0.0
@@ -155,14 +161,21 @@ def _upsert_now(key: str, payload: Any) -> bool:
 
 
 def _saver_loop() -> None:
-    """Background flusher: at most one upsert per dirty key per interval."""
+    """Background flusher: at most one upsert per dirty key per interval,
+    honouring per-key minimum intervals (data_json: max 1 write/10s)."""
     while not _saver_stop.is_set():
         _time.sleep(_FLUSH_INTERVAL_S)
+        now = _time.monotonic()
         with _lock:
-            batch = dict(_pending)
-            _pending.clear()
-        for key, payload in batch.items():
-            if not _upsert_now(key, payload):
+            due = {k: v for k, v in _pending.items()
+                   if now - _last_written.get(k, 0.0) >= _KEY_MIN_INTERVAL_S.get(k, _FLUSH_INTERVAL_S)}
+            for k in due:
+                _pending.pop(k, None)
+        for key, payload in due.items():
+            if _upsert_now(key, payload):
+                with _lock:
+                    _last_written[key] = _time.monotonic()
+            else:
                 # Re-queue so the next tick retries (fail-open, no loss).
                 with _lock:
                     _pending.setdefault(key, payload)

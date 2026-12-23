@@ -1282,10 +1282,43 @@ class DataManager:
             sections = entry["sections"] = {}
         return sections
 
+    _CHAT_CACHE_MAX = 512
+
+    def _chat_cache_get(self, user_id: int) -> Optional[Dict[str, Any]]:
+        cache = getattr(self, "_chat_cache", None)
+        if cache is None:
+            return None
+        rec = cache.get(int(user_id))
+        return copy.deepcopy(rec) if isinstance(rec, dict) else None
+
+    def _chat_cache_put(self, user_id: int, record: Dict[str, Any]) -> None:
+        cache = getattr(self, "_chat_cache", None)
+        if cache is None:
+            cache = self._chat_cache = {}
+        cache[int(user_id)] = copy.deepcopy(record)
+        while len(cache) > self._CHAT_CACHE_MAX:
+            cache.pop(next(iter(cache)), None)
+
     def load_chat(self, user_id: int, first_name: str = "User", scope: str = "private") -> Dict[str, Any]:
-        """Load Mongo-primary memory; JSON is only the local crash mirror."""
+        """Load Mongo-primary memory; JSON is only the local crash mirror.
+
+        In-process LRU (512 users): a cached record is served without a
+        Mongo round-trip. Writes still go through save_chat -> coalesced
+        saver. Memory is per-process (single replica), so no staleness
+        across instances to worry about.
+        """
         path = self._chat_file(user_id)
         with self._lock:
+            cached = self._chat_cache_get(user_id)
+            if cached is not None:
+                pref = ((cached.get("memory") or {}).get("preferred_name") or "").strip()
+                if pref:
+                    cached["name"] = pref
+                elif not cached.get("name") and first_name:
+                    cached["name"] = first_name
+                cached["telegram_name"] = first_name
+                self._scope_sections(cached, scope)
+                return cached
             data: Optional[Dict[str, Any]] = None
             if mongo_store.enabled():
                 remote = mongo_store.load_state(mongo_store.chat_state_key(user_id))
@@ -1319,6 +1352,7 @@ class DataManager:
                 data["name"] = first_name
             data["telegram_name"] = first_name
             self._scope_sections(data, scope)
+            self._chat_cache_put(user_id, data)
             return data
 
     @staticmethod
@@ -1368,6 +1402,7 @@ class DataManager:
             if mongo_store.enabled():
                 mongo_store.save_state(mongo_store.chat_state_key(user_id), mongo_payload)
             self._atomic_write(self._chat_file(user_id), mirror)
+            self._chat_cache_put(user_id, record)
 
     def append_chat(self, user_id: int, first_name: str, role: str, text: str, scope: str = "private") -> Dict[str, Any]:
         with self._lock:
@@ -7061,7 +7096,10 @@ class ConfigPageHandler(BaseHTTPRequestHandler):
             record = dm.get_group(group_id) or {}
             checked = ((record.get("stats") or {}).get("checked_at") or "")
             try:
-                fresh = bool(checked) and (datetime.now() - datetime.fromisoformat(checked)).total_seconds() < 300
+                # 1800s (was 300s): dashboard polls every 60s; stats refresh
+                # hits Telegram per group + a full-state save. Member counts
+                # changing within the hour is acceptable for this dashboard.
+                fresh = bool(checked) and (datetime.now() - datetime.fromisoformat(checked)).total_seconds() < 1800
             except (TypeError, ValueError):
                 fresh = False
             if not fresh:

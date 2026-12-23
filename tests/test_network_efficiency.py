@@ -122,6 +122,67 @@ def test_shrink_guard_blocks_empty_over_real():
         mongo_store._get_collection = original_get
 
 
+def test_saver_respects_key_min_interval():
+    # data_json writes are capped at one per _KEY_MIN_INTERVAL_S window even
+    # if the saver ticks faster — this is what stops the ~750KB document
+    # being re-uploaded every second under chat load.
+    fake = FakeCollection()
+    original_get = mongo_store._get_collection
+    original_enabled = mongo_store.enabled
+    mongo_store._get_collection = lambda: fake
+    mongo_store.enabled = lambda: True
+    mongo_store._saver_started = False
+    mongo_store._saver_stop.clear()
+    mongo_store._pending.clear()
+    mongo_store._last_written.clear()
+    try:
+        mongo_store._FLUSH_INTERVAL_S = 0.2
+        check("saver starts (interval test)", mongo_store.start_saver() is True)
+        mongo_store.save_state("data_json", {"users": {"1": {}}})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not fake.upserts:
+            time.sleep(0.05)
+        check("first data_json write lands", len(fake.upserts) == 1, len(fake.upserts))
+        # Immediate second save must be held back by the 10s key window.
+        mongo_store.save_state("data_json", {"users": {"2": {}}})
+        time.sleep(0.9)
+        check("second write held by min-interval", len(fake.upserts) == 1, len(fake.upserts))
+        check("held payload still pending", mongo_store.pending_count() == 1)
+        # flush_state forces it now (critical saves / shutdown).
+        written = mongo_store.flush_state()
+        check("flush overrides min-interval", written == 1 and len(fake.upserts) == 2)
+    finally:
+        mongo_store._saver_stop.set()
+        time.sleep(0.3)
+        mongo_store._saver_started = False
+        mongo_store._FLUSH_INTERVAL_S = 5.0
+        mongo_store._get_collection = original_get
+        mongo_store.enabled = original_enabled
+        mongo_store._pending.clear()
+        mongo_store._last_written.clear()
+
+
+def test_chat_cache_hits():
+    import tempfile, json as _json
+    from pathlib import Path as _P
+    with tempfile.TemporaryDirectory() as td:
+        path = _P(td) / "data.json"
+        path.write_text(_json.dumps({"users": {}}), encoding="utf-8")
+        dm = bot.DataManager(str(path))
+        dm.CHAT_DIR = _P(td) / "chats"
+        dm.append_chat(777, "CacheUser", "user", "hello cache", scope="private")
+        loads = {"n": 0}
+        original = bot.mongo_store.load_state
+        bot.mongo_store.load_state = lambda k: (loads.__setitem__("n", loads["n"] + 1) or original(k))
+        try:
+            r1 = dm.load_chat(777, "CacheUser")
+            r2 = dm.load_chat(777, "CacheUser")
+        finally:
+            bot.mongo_store.load_state = original
+        check("chat served from cache (no Mongo reload)", loads["n"] == 0, loads)
+        check("cached record intact", r1["user_id"] == 777 and r2["user_id"] == 777)
+
+
 def test_persona_cached():
     bot._PERSONA_CACHE["data"] = {"master_prompt": "cached prompt", "x": 1}
     bot._PERSONA_CACHE["at"] = bot._time.monotonic()
@@ -135,6 +196,8 @@ def main():
     test_saver_thread_flushes()
     test_chat_log_batches()
     test_shrink_guard_blocks_empty_over_real()
+    test_saver_respects_key_min_interval()
+    test_chat_cache_hits()
     test_persona_cached()
     print("ALL NETWORK EFFICIENCY CHECKS PASSED")
 
